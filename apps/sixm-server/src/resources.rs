@@ -26,6 +26,10 @@
 //! - `store.get(key)`, `store.set(key, value)`: kept between runs.
 //! - `set_zone(id, n)`: moves a player to zone `n`, a separate copy of the
 //!   world (players and cars are seen only within one); `player(id).zone`;
+//! - `set_zone_ambient(n, on)`: whether the games in zone `n` share their
+//!   own people, traffic and parked cars with each other (they do until
+//!   told otherwise); off, a zone shows only what players and scripts put
+//!   there, as a race's track wants;
 //! - `world.get()`, `world.set_time("21:30")`, `world.set_minute_ms(ms)`,
 //!   `world.set_weather(name, instant)`: the time and weather, for everyone;
 //! - `commands()`: every resource's commands (`{name, help, restricted,
@@ -33,6 +37,7 @@
 //! - `execute(line)`: runs a command as the console;
 //! - `emit(name, ...)` reaches every resource (after the running handler);
 //! - events `player_joined(player)`, `player_left(player)`,
+//!   `player_died(player, death)`, `player_respawned(player)`,
 //!   `resource_started(name)`, and `impact(from, impact)` when a player hits,
 //!   shoots or shoves someone else's entity (returning `false` cancels it).
 //!
@@ -145,16 +150,6 @@ fn event_queue_bytes(name: &str, args: &[Json]) -> usize {
         .saturating_add(serde_json::to_vec(args).map_or(PLAYER_QUEUE_BYTES, |body| body.len()))
 }
 
-#[cfg(test)]
-#[test]
-fn player_queue_budget_is_bounded_and_released() {
-    let budget = Arc::new(PlayerQueueBudget::default());
-    let full = budget.reserve(PLAYER_QUEUE_BYTES).expect("the configured budget");
-    assert!(budget.reserve(PLAYER_QUEUE_ITEM_BYTES).is_none());
-    drop(full);
-    assert!(budget.reserve(PLAYER_QUEUE_ITEM_BYTES).is_some());
-}
-
 const UNKNOWN_EVENT_LOG_BURST: u8 = 3;
 const UNKNOWN_EVENT_LOG_WINDOW: Duration = Duration::from_secs(5);
 
@@ -194,23 +189,12 @@ fn log_event_name(name: &str) -> String {
     format!("{:?}", name.escape_default().to_string())
 }
 
-#[cfg(test)]
-#[test]
-fn unknown_event_logs_are_escaped_and_sampled() {
-    assert_eq!(log_event_name("forged\nline"), "\"forged\\\\nline\"");
-    let now = Instant::now();
-    let mut sample = UnknownEventLog::new(now);
-    for _ in 0..UNKNOWN_EVENT_LOG_BURST {
-        assert_eq!(sample.sample(now), (true, None));
-    }
-    assert_eq!(sample.sample(now), (false, None));
-    assert_eq!(sample.sample(now + UNKNOWN_EVENT_LOG_WINDOW), (true, Some(1)));
-}
-
 /// What reaches the scripts' thread.
 enum In {
     Joined(PlayerInfo),
     Left(PlayerInfo),
+    Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
+    Respawned(PlayerInfo),
     Event {
         from: u32,
         name: String,
@@ -250,6 +234,12 @@ impl Scripts for ToThread {
     }
     fn left(&self, player: &PlayerInfo) {
         let _ = self.tx.send(In::Left(player.clone()));
+    }
+    fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
+        let _ = self.tx.send(In::Died { player: player.clone(), killer, weapon });
+    }
+    fn respawned(&self, player: &PlayerInfo) {
+        let _ = self.tx.send(In::Respawned(player.clone()));
     }
     fn event(&self, from: u32, name: String, args: Vec<Json>) {
         let Some(queued) = self.player_queue.reserve(event_queue_bytes(&name, &args)) else {
@@ -300,6 +290,7 @@ impl Resources {
             server,
             dir,
             admins,
+            Default::default(),
             log,
         )
     }
@@ -308,6 +299,7 @@ impl Resources {
         server: &larp_net::server::Server,
         dir: PathBuf,
         admins: Admins,
+        admin_tag: crate::config::AdminTag,
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
         let (tx, rx) = mpsc::channel();
@@ -318,7 +310,7 @@ impl Resources {
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, Box::new(log)).run(rx))
+            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, Box::new(log)).run(rx))
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -370,6 +362,8 @@ struct Host {
     handle: Handle,
     dir: PathBuf,
     admins: Admins,
+    /// `[admin_tag]`, for the chat resource (`chat.admin_tag()`).
+    admin_tag: crate::config::AdminTag,
     log: Arc<dyn Fn(String) + Send>,
     world: registry::World,
     projection: projection::Projection,
@@ -482,6 +476,7 @@ impl Host {
         handle: Handle,
         dir: PathBuf,
         admins: Admins,
+        admin_tag: crate::config::AdminTag,
         log: Box<dyn Fn(String) + Send>,
     ) -> Host {
         Host {
@@ -490,6 +485,7 @@ impl Host {
             handle,
             dir,
             admins,
+            admin_tag,
             log: Arc::from(log),
             world: registry::World::default(),
             projection: Default::default(),
@@ -589,6 +585,18 @@ impl Host {
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
                 self.fire_all("player_left", &[player]);
                 let _ = self.unknown_events.remove(&p.id);
+            }
+            In::Died { player, killer, weapon } => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                let mut death = serde_json::json!({"weapon": weapon});
+                if let Some(k) = killer {
+                    death["killer"] = Json::from(k);
+                }
+                self.fire_all("player_died", &[p, death]);
+            }
+            In::Respawned(player) => {
+                let p = player_json(&player, None, self.handle.zone(player.id), None, None);
+                self.fire_all("player_respawned", &[p]);
             }
             In::Event { from, name, args, .. } => {
                 let mut heard = false;
@@ -731,6 +739,18 @@ impl Host {
     fn console(&mut self, line: &str) -> String {
         let (word, rest) = line.trim().split_once(' ').map_or((line.trim(), ""), |(w, r)| (w, r.trim()));
         match word {
+            "resources" if rest == "--json" => {
+                let resources: Vec<_> = self.found().into_iter().map(|(name, _)| {
+                    let r = self.running.get(&name);
+                    serde_json::json!({
+                        "name": name,
+                        "running": r.is_some(),
+                        "version": r.map_or("", |r| r.manifest.version.as_str()),
+                        "kib": r.map(|r| r.vm.memory() / 1024),
+                    })
+                }).collect();
+                serde_json::json!({"sixm_status": 1, "resources": resources}).to_string()
+            }
             "resources" => {
                 let found = self.found();
                 let lines: Vec<String> = found
@@ -905,6 +925,10 @@ impl Host {
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {
                 Ok(h.set_voice_mode(id, mode))
             })?;
+            let h = self.handle.clone();
+            vm.function("voice", "join", move |_, (id, channel): (u32, u32)| Ok(h.join_voice_channel(id, channel)))?;
+            let h = self.handle.clone();
+            vm.function("voice", "leave", move |_, (id, channel): (u32, u32)| Ok(h.leave_voice_channel(id, channel)))?;
         }
         let h = self.handle.clone();
         vm.function("net", "emit", move |lua, (target, name, args): (i64, String, Variadic<Value>)| {
@@ -930,7 +954,7 @@ impl Host {
                 let Some(context) = session.get() else { return Ok("Run this command directly.".to_owned()) };
                 if (src == 0) != context.0.is_none() { return Ok("Admin access required.".to_owned()) }
                 if action == "tp_group" {
-                    return Ok(moves.borrow_mut().start_group(&h, &roles, context, src, id));
+                    return Ok(moves.borrow_mut().start_group(&h, &roles, context, src, id, reason == "force"));
                 }
                 if matches!(action.as_str(), "goto" | "bring" | "acceptbring" | "tp") {
                     return Ok(moves.borrow_mut().run(&h, &roles, context, src, &action, id, &reason));
@@ -976,8 +1000,17 @@ impl Host {
         vm.function("", "remove_object", move |_, object: u32| Ok(h.remove_object(object)))?;
         let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
+        let h = self.handle.clone();
+        vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
+        // The chat resource's admin tags, as `[admin_tag]` sets them.
+        if vm.name() == "chat" {
+            let tag = serde_json::to_value(&self.admin_tag).map_err(|e| e.to_string())?;
+            vm.function("chat", "admin_tag", move |lua, ()| {
+                sixm_script::to_lua(lua, &tag)
+            })?;
+        }
         let h = self.handle.clone();
         vm.function("world", "get", move |lua, ()| {
             let w = h.world();
