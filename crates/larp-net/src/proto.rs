@@ -1442,6 +1442,26 @@ pub fn reader<T: for<'de> Deserialize<'de> + Send + 'static>(
     rx
 }
 
+/// A reliable reader with bounded decoded read-ahead. When its consumer is
+/// busy, awaiting the channel applies transport backpressure instead of
+/// retaining an unbounded number of attacker-controlled messages.
+pub(crate) fn bounded_reader<T: for<'de> Deserialize<'de> + Send + 'static>(
+    mut recv: quinn::RecvStream,
+    capacity: usize,
+) -> tokio::sync::mpsc::Receiver<Result<Option<T>, crate::Error>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+    tokio::spawn(async move {
+        loop {
+            let msg = read_msg::<T>(&mut recv).await;
+            let last = !matches!(msg, Ok(Some(_)));
+            if tx.send(msg).await.is_err() || last {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 /// Reads one reliable message; `None` at the stream's end.
 pub async fn read_msg<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream) -> Result<Option<T>, crate::Error> {
     read_msg_within(recv, MAX_MESSAGE).await
