@@ -3588,9 +3588,9 @@ mod last_words_tests {
     fn a_goodbye_still_waiting_is_heard_when_the_connection_goes() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let after = |said: Vec<Result<Option<ClientMsg>, Error>>| {
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(16);
             for s in said {
-                tx.send(s).unwrap();
+                tx.try_send(s).unwrap();
             }
             drop(tx);
             rt.block_on(last_words(&mut rx))
