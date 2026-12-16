@@ -50,7 +50,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -116,31 +116,85 @@ fn yes() -> bool {
 const PLAYER_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 const PLAYER_QUEUE_ITEM_BYTES: usize = 256;
 
+// Verified players keep their numeric id across reconnects. A guest can
+// get a new number, so also bound all guest work together. Never refund
+// on leave: the channel can still own items from the old connection.
+const PLAYER_SHARE: usize = 256 * 1024;
+const GUEST_QUEUE_BYTES: usize = PLAYER_QUEUE_BYTES / 2;
+// Keep the final 256 KiB (128 KiB in the guest pool) for small first
+// items from players with no pending work. This is admission, not priority.
+const FIRST_ITEM: usize = 1024;
+const FIRST_RESERVE: usize = 256 * 1024;
+
 #[derive(Default)]
+struct Charges {
+    total: usize,
+    guests: HashSet<u32>,
+    guest_bytes: usize,
+    players: BTreeMap<u32, usize>,
+    warned: BTreeMap<u32, Instant>,
+}
+
 struct PlayerQueueBudget {
-    used: AtomicUsize,
+    charges: Mutex<Charges>,
+    warnings: mpsc::SyncSender<u32>,
 }
 
 impl PlayerQueueBudget {
-    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<PlayerQueuePermit> {
+    fn new() -> (Arc<Self>, mpsc::Receiver<u32>) {
+        let (warnings, rx) = mpsc::sync_channel(256);
+        (Arc::new(Self { charges: Mutex::default(), warnings }), rx)
+    }
+
+    fn charges(&self) -> std::sync::MutexGuard<'_, Charges> {
+        self.charges.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reserve(self: &Arc<Self>, from: u32, bytes: usize) -> Option<PlayerQueuePermit> {
         let bytes = bytes.max(PLAYER_QUEUE_ITEM_BYTES);
-        self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&next| next <= PLAYER_QUEUE_BYTES)
-            })
-            .ok()?;
-        Some(PlayerQueuePermit { budget: self.clone(), bytes })
+        let mut c = self.charges();
+        let used = c.players.get(&from).copied().unwrap_or_default();
+        let guest = c.guests.contains(&from);
+        let spare = if used == 0 && bytes <= FIRST_ITEM { 0 } else { FIRST_RESERVE };
+        if bytes > PLAYER_SHARE - used || bytes > (PLAYER_QUEUE_BYTES - spare).saturating_sub(c.total)
+            || (guest && bytes > (GUEST_QUEUE_BYTES - spare / 2).saturating_sub(c.guest_bytes))
+        {
+            let now = Instant::now();
+            if c.warned.get(&from).is_none_or(|at| now.duration_since(*at) >= UNKNOWN_EVENT_LOG_WINDOW) {
+                // Never let diagnostic traffic build another unbounded queue.
+                if c.warned.len() >= 1024 {
+                    c.warned.retain(|_, at| now.duration_since(*at) < UNKNOWN_EVENT_LOG_WINDOW);
+                }
+                if c.warned.len() < 1024 {
+                    c.warned.insert(from, now);
+                    let _ = self.warnings.try_send(from);
+                }
+            }
+            return None;
+        }
+        c.total += bytes;
+        if guest { c.guest_bytes += bytes; }
+        c.players.insert(from, used + bytes);
+        Some(PlayerQueuePermit { budget: self.clone(), from, guest, bytes })
     }
 }
 
 struct PlayerQueuePermit {
     budget: Arc<PlayerQueueBudget>,
+    from: u32,
+    guest: bool,
     bytes: usize,
 }
 
 impl Drop for PlayerQueuePermit {
     fn drop(&mut self) {
-        let _ = self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        let mut c = self.budget.charges();
+        c.total -= self.bytes;
+        if self.guest { c.guest_bytes -= self.bytes; }
+        if let Some(used) = c.players.get_mut(&self.from) {
+            *used -= self.bytes;
+            if *used == 0 { c.players.remove(&self.from); }
+        }
     }
 }
 
@@ -186,7 +240,7 @@ impl UnknownEventLog {
 }
 
 fn log_event_name(name: &str) -> String {
-    format!("{:?}", name.escape_default().to_string())
+    format!("{name:?}")
 }
 
 /// What reaches the scripts' thread.
@@ -230,9 +284,11 @@ struct ToThread {
 
 impl Scripts for ToThread {
     fn joined(&self, player: &PlayerInfo) {
+        if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
         let _ = self.tx.send(In::Joined(player.clone()));
     }
     fn left(&self, player: &PlayerInfo) {
+        self.player_queue.charges().guests.remove(&player.id);
         let _ = self.tx.send(In::Left(player.clone()));
     }
     fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
@@ -242,7 +298,7 @@ impl Scripts for ToThread {
         let _ = self.tx.send(In::Respawned(player.clone()));
     }
     fn event(&self, from: u32, name: String, args: Vec<Json>) {
-        let Some(queued) = self.player_queue.reserve(event_queue_bytes(&name, &args)) else {
+        let Some(queued) = self.player_queue.reserve(from, event_queue_bytes(&name, &args)) else {
             return;
         };
         let _ = self.tx.send(In::Event { from, name, args, _queued: queued });
@@ -251,15 +307,16 @@ impl Scripts for ToThread {
     fn session_command(&self, from: u32, session: u64, line: String) {
         let Some(queued) = self
             .player_queue
-            .reserve(PLAYER_QUEUE_ITEM_BYTES.saturating_add(line.len()))
+            .reserve(from, PLAYER_QUEUE_ITEM_BYTES.saturating_add(line.len()))
         else {
             return;
         };
         let _ = self.tx.send(In::Command { from, session, queued: Instant::now(), line, _queued: queued });
     }
     fn impact(&self, from: u32, impact: Impact, verdict: tokio::sync::oneshot::Sender<bool>) {
-        // A send that fails drops the verdict's sender: the server lets the impact go on.
-        let Some(queued) = self.player_queue.reserve(PLAYER_QUEUE_ITEM_BYTES) else {
+        // A full queue is not a vote to allow the impact.
+        let Some(queued) = self.player_queue.reserve(from, PLAYER_QUEUE_ITEM_BYTES) else {
+            let _ = verdict.send(false);
             return;
         };
         let _ = self.tx.send(In::Impact { from, impact, verdict, _queued: queued });
@@ -303,14 +360,15 @@ impl Resources {
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
         let (tx, rx) = mpsc::channel();
+        let (player_queue, warnings) = PlayerQueueBudget::new();
         server.set_scripts(Arc::new(ToThread {
             tx: tx.clone(),
-            player_queue: Arc::new(PlayerQueueBudget::default()),
+            player_queue,
         }));
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, Box::new(log)).run(rx))
+            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, Box::new(log)).run(rx, warnings))
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -520,7 +578,7 @@ impl Host {
         out
     }
 
-    fn run(mut self, rx: mpsc::Receiver<In>) {
+    fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>) {
         let found = self.found();
         if found.is_empty() {
             self.say(format!("resources: none in {} (a folder per resource, with a resource.toml or a FiveM fxmanifest.lua)", self.dir.display()));
@@ -533,6 +591,9 @@ impl Host {
         }
         let mut next_database = 0usize;
         loop {
+            for id in warnings.try_iter().take(8) {
+                (self.log)(format!("#{id} exceeded a resource queue budget: dropping work"));
+            }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(i @ In::Settle(_)) => {
                     self.take(i);
@@ -945,6 +1006,12 @@ impl Host {
             let (h, admins, session) = (self.handle.clone(), self.admins.clone(), self.session.clone());
             let moves = std::rc::Rc::new(std::cell::RefCell::new(larp_net::server::Moves::default()));
             let (step, step_handle, step_admins) = (moves.clone(), h.clone(), admins.clone());
+            let (refuse, refuse_handle) = (moves.clone(), h.clone());
+            // A game's refusal of the move it was asked for (its own words).
+            vm.function("", "move_refused", move |_, (src, reason): (u32, String)| {
+                refuse.borrow_mut().refused(&refuse_handle, src, &reason);
+                Ok(())
+            })?;
             vm.function("", "step_move_group", move |_, enabled: bool| {
                 let roles = step_admins.read().unwrap_or_else(|e| e.into_inner());
                 Ok(step.borrow_mut().step_group(&step_handle, &roles, enabled))
