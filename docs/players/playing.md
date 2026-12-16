@@ -39,6 +39,13 @@ still be hit. Offline and in Story Mode they pause as before.
 Free Roam hosts can limit new traffic and pedestrians. Cars already there
 leave naturally. Story Mode uses the game's normal amounts.
 
+In Free Roam the game's police can come after you, unless the host turned
+wanted levels off (`wanted = false`); during a race they never do. Joining
+a shared vehicle can give you the highest wanted level among its
+occupants. This needs support from both clients and the server. Getting out leaves your stars in place. You can lose them normally.
+If you die while wanted, respawning clears your stars. Police ignore you
+for one second after you respawn so the old chase doesn't start again.
+
 These controls assume the server runs the corresponding supplied resources.
 A host can choose a different chat, for example, or no spawn menu at all.
 
@@ -87,6 +94,16 @@ a preference to stop voice altogether; `voice on` restores it.
   focus (L3 and R3), which still works otherwise, and not when you die
   (Wasted). The world, and every other player, keep moving at full speed.
   Offline and in Story Mode time slows as before.
+- When another player kills you, the kill feed says who (`Ann killed you`,
+  or `You died` with no killer), and the one who killed you sees
+  `You killed <name>`. The view then turns to your killer, head and
+  shoulders with their name above, and follows them for about 4 s, back to
+  your own view before you respawn. It doesn't show in Story Mode, during a
+  sky camera move, or when your killer left or is too far away to be here.
+  On a busy server, whoever is shooting at you, and your killer, have their
+  character made before other players near you, so you see them sooner.
+  `killcam off` in F9 turns it off (saved); `killcam test` shows the nearest
+  player.
 - **F3 → Characters** offers character models. Choose **Be yourself again** or
   `/ped reset` to go back. The stock menu changes the model, not individual
   garments. SixM reads the clothing you wear and sends changes to other
@@ -108,6 +125,12 @@ and X/Y are A/B and X/Y, Q/E the shoulders, F/H the stick clicks and
 Esc/Tab Menu/View. A held direction takes over just that axis; release it
 or press both directions to return to the stick. With several pads the
 keys go to one only. SixM shortcuts still use the real controller.
+
+SixM reads Xbox-style pads, pads the runner hands over through SDL3, and
+the DualSense, DualShock 4 and Switch Pro by themselves over USB or
+Bluetooth, for runners that keep those to themselves (LarpCity without
+SDL3.dll, to drive the adaptive triggers and light bar). SixM only reads
+such a pad: the runner's rumble, triggers and light bar are untouched.
 
 [Default SixM bindings](../../mods/sixm/src/keys.rs), not the game's
 driving controls. On a controller, hold the indicated shoulder button

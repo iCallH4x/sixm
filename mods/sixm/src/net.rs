@@ -46,6 +46,8 @@ fn refusal_text(reason: &str) -> &str {
             "Build check failed. Update SixM and restart.",
         r if r.starts_with("protocol: refusing ") =>
             "Join data too large. Tell the host the sizes.",
+        r if larp_net::same_build::wanted(r).is_some() =>
+            "Server runs another SixM build. See the console.",
         _ => reason,
     }
 }
@@ -90,6 +92,8 @@ fn join_help_fits_the_browser_and_preserves_name_setup() {
         ("Your SixM (build 1) is older than build 2.", "Update"),
         ("Your SixM is older than build 2.", "Update"),
         ("protocol: refusing welcome: 10 bytes (limit 9)", "sizes"),
+        (larp_net::same_build::refusal(193, Some(195)).as_str(), "another SixM build"),
+        (larp_net::same_build::refusal(195, None).as_str(), "another SixM build"),
     ] {
         let hint = refusal_text(reason);
         assert!(hint.len() <= 50 && hint.contains(action), "{hint}");
@@ -196,6 +200,7 @@ struct Net {
     client: Option<Client>,
     story_notice: Option<Instant>,
     send_gate: crate::takeoff::SenderThrottle,
+    wanted: crate::wanted::Sharing,
     seq: u32,
     /// A path being recorded: the file, when it started, points so far.
     record: Option<(std::fs::File, Instant, u32, String)>,
@@ -214,6 +219,7 @@ static NET: Mutex<Net> = Mutex::new(Net {
     progress: JoinProgress::Quiet,
     story_notice: None,
     send_gate: crate::takeoff::SenderThrottle::new(SEND_EVERY),
+    wanted: crate::wanted::Sharing::new(),
     seq: 0,
     record: None,
     server: None,
@@ -389,6 +395,14 @@ pub fn away(m: &Mod) {
     if let Some(c) = client {
         c.close_for_now();
     }
+}
+
+/// A reload for another reason than leaving a server (a change of build
+/// the server asked for): `server`, as `addr [pin]`, is joined by the next
+/// load ([`rejoin`]).
+pub fn rejoin_after_reload(m: &Mod, server: &str) {
+    let _ = std::fs::create_dir_all(m.data_dir());
+    let _ = std::fs::write(m.data_dir().join(REJOIN_FILE), server);
 }
 
 /// The server last joined, `addr [pin]`: joined again when the game starts.
@@ -651,7 +665,9 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    net().wanted.stop(m);
     crate::tp::disconnected(m);
+    puppets::forget_far_bodies();
     puppets::purge_streamed(m);
     objects::clear(m);
     crate::vehicle_looks::reset_session();
@@ -1077,6 +1093,7 @@ pub fn tick(m: &Mod) {
     if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
     autojoin_tick(m);
     let mut n = net();
+    n.wanted.maintain(m, Instant::now());
     if n.client.is_none() { npcs::retry_restore(m); }
     let mut dropped = None;
     let mut progress = n.progress;
@@ -1138,7 +1155,7 @@ pub fn tick(m: &Mod) {
                 client.emit("sixm:mode", vec![story.into()]);
                 // Welcome can still contain free roam peers until the server moves us.
                 story_notice = story.then(Instant::now);
-                crate::stats::event(format!("ev=join build={} runner={}", crate::update::BUILD, crate::stats::runner()));
+                crate::stats::event(format!("ev=join build={} runner={} update={}", crate::update::BUILD, crate::stats::runner(), crate::update::health(m)));
                 for line in crate::ending::joined(client.farewell()) {
                     crate::stats::event(line);
                 }
@@ -1197,12 +1214,23 @@ pub fn tick(m: &Mod) {
             }
             match &e {
                 Event::Refused(reason) => {
-                    let hint = refusal_text(reason);
-                    crate::menu::refused(hint);
-                    crate::ui::notify(&m, &format!("SixM: refused: {hint}"), 5000);
+                    // A server that lets in only its own build: SixM changes
+                    // to it and says so itself.
+                    let server = n.server.as_ref().map(|addr| match &n.pin {
+                        Some(pin) => format!("{addr} {pin}"),
+                        None => addr.clone(),
+                    });
+                    if let Some(hint) = crate::update::server::refused(m, reason, server) {
+                        crate::menu::refused(hint);
+                    } else {
+                        let hint = refusal_text(reason);
+                        crate::menu::refused(hint);
+                        crate::ui::notify(&m, &format!("SixM: refused: {hint}"), 5000);
+                    }
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Warn);
                 }
                 Event::Connected { .. } => {
+                    crate::update::server::joined(m, view_now.same_build);
                     crate::ui::notify(&m, &format!("sixm: {e}"), 3000);
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Good);
                 }
@@ -1315,6 +1343,7 @@ pub fn tick(m: &Mod) {
     }
     let firing = connected && game::player_ped(m).is_some_and(|p| world::shooting(m, p));
     if firing {
+        crate::pvplog::line("shot", "");
         SHOT.store(true, Ordering::Relaxed);
         let n = SHOTS.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 10 || n % 50 == 0 {
@@ -1368,6 +1397,7 @@ pub fn tick(m: &Mod) {
                 m.log(&format!("net: sending our position, number {sent}: ({:.1}, {:.1}, {:.1})", state.pos[0], state.pos[1], state.pos[2]));
             }
             c.send_state(state);
+            crate::pvplog::sent(&state, takeoff_bypass && !due);
         }
         if let Some((file, began, points, _)) = n.record.as_mut() {
             let s = state;
@@ -1395,6 +1425,7 @@ pub fn tick(m: &Mod) {
         // throttle and re-anchor the cadence from now.
         n.send_gate.mark_sent(Instant::now(), state, takeoff_bypass && !due);
     }
+    let n = &mut *n;
     let Some(client) = n.client.as_ref() else { return };
     // Mid-teleport the game has enough to load: nothing of others' is made.
     // Only the car that travels goes on being shared.
@@ -1414,13 +1445,14 @@ pub fn tick(m: &Mod) {
     let shared = objects::vehicles(&view);
     // Each part timed: a 7 s tick (2026-12-11) could not say which part.
     // Observe death, loss and respawn before draining any prior contact.
-    let body = view.id.and_then(|_| crate::timed(m, "net/combat", || combat::tick(m, client, &view)));
+    let body = view.id.and_then(|_| crate::timed(m, "net/combat", || combat::tick(m, client, &view, &mut n.wanted)));
     let mut aimed = None;
     let action = combat::action(m, client, body, &mut aimed);
     let (mut hits, throws) = crate::timed(m, "net/puppets", || puppets::fighting_tick(m, &view, local, &shared, action, firing, body.zip(aimed)));
     puppets::unseen::flush(client);
     crate::nameplates::pick(&view);
     crate::recorder::sample(m, &view);
+    pvp_frame(m, &view, body, action, aimed);
     crate::timed(m, "net/vehtrace", crate::vehtrace::report);
     if view.id.is_some() {
         if !crate::story::active(m) {
@@ -1434,6 +1466,7 @@ pub fn tick(m: &Mod) {
         }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
+        n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
         // Bodies: each pose names its rig and goes only on a puppet of the
@@ -1443,6 +1476,44 @@ pub fn tick(m: &Mod) {
         }
         combat::fall::finish(m, &view);
     }
+}
+
+/// The fight log's lines of our own body: each frame while another player is
+/// near (`me`), and the round trips once a second (`net`).
+fn pvp_frame(m: &Mod, view: &larp_net::View, body: Option<larp_mod_api::Guid>, action: Option<u64>, aimed: Option<larp_mod_api::Guid>) {
+    if !crate::pvplog::on() {
+        return;
+    }
+    crate::pvplog::second(|| {
+        let mut text = format!("srv_rtt={} players={}", view.server_rtt.map_or(-1, |r| r.as_millis() as i64), view.players.len());
+        for (id, rtt) in &view.player_rtt {
+            text.push_str(&format!(" rtt{id}={}", rtt.as_millis()));
+        }
+        text
+    });
+    let Some(me) = body else { return };
+    if !crate::pvplog::me_due() {
+        return;
+    }
+    let Some(at) = game::coords(m, me) else { return };
+    let mut text = format!(
+        "pos={:.2},{:.2},{:.2} hd={:.1} spd={:.2} hp={} mel={} rag={}",
+        at.x, at.y, at.z,
+        world::heading(m, me).unwrap_or(-1.0),
+        world::speed(m, me),
+        game::health(m, me).unwrap_or(-1),
+        action.map_or("0".to_owned(), |serial| format!("{serial}")),
+        u8::from(world::is_ragdoll(m, me)),
+    );
+    // Whom the game has our blow aimed at, and where their copy stands here.
+    if let Some(target) = aimed {
+        let who = puppets::player_of(target).map_or("npc".to_owned(), |id| id.to_string());
+        text.push_str(&format!(" aimed={who}"));
+        if let Some(c) = game::coords(m, target) {
+            text.push_str(&format!(" aimed_at={:.2},{:.2},{:.2} aimed_m={:.2}", c.x, c.y, c.z, c.distance(at)));
+        }
+    }
+    crate::pvplog::line("me", &text);
 }
 
 /// Starts (`name`) or stops (`stop`) recording the player's path.
@@ -1469,6 +1540,13 @@ pub fn record(m: &Mod, what: &str) -> Result<String, String> {
 pub fn has_client() -> bool { net().client.is_some() }
 
 pub fn joined() -> bool { net().client.as_ref().is_some_and(Client::joined) }
+
+/// The server we are in, or joining or trying again ([`disconnect`] leaves
+/// it): its address, and the fingerprint its certificate is checked against.
+pub fn destination() -> Option<(String, Option<String>)> {
+    let n = net();
+    n.server.clone().map(|server| (server, n.pin.clone()))
+}
 
 // Same origin as outgoing player states. Never re-lock NET from the resource tick.
 pub(crate) fn sample_clock() -> u32 {

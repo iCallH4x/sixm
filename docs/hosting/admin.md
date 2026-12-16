@@ -130,9 +130,9 @@ the three-second `/weapon` limit.
 | Command | Arguments | Result |
 | --- | --- | --- |
 | `kick` | `#id [reason]` | Disconnect a player, who reads the reason. Admins can only be removed from the server window. |
-| `ban` | `#id [reason]` | Disconnect a player and refuse them from now on. Admins can only be banned from the server window. |
+| `ban` | `#id [reason]` or `fluxer:<id> [reason]` | Disconnect a player and refuse them from now on. Admins can only be banned from the server window. `fluxer:<id>` bans a Fluxer account, online or not, from the server window only. |
 | `whitelist` | `[on/off/add/remove/refused/after number]` | Manage invitations privately. |
-| `bans` | `[after number]` | Five bans at a time: number, name, day, who and why. |
+| `bans` | `[after number]` | Five bans at a time: number, name, Fluxer account if any, day, who and why. |
 | `unban` | `number` | Lift a ban by its number in `bans`, not by player ID. |
 | `announce` | `message` | A public message in everyone's chat, up to 160 characters. |
 
@@ -147,13 +147,20 @@ resource, which new servers have by default. On an older server, copy its folder
 from a fresh `init`. `stop moderation` turns the
 commands off; bans still hold.
 
-A ban is for the player's key. Somebody who makes a new key can join again; SixM
-doesn't use addresses or hardware to recognise people. Bans are kept in
+A ban is for the player's key. On a server that requires Fluxer
+(`fluxer.required`), it is also for the Fluxer account they signed in with, so
+making a new key doesn't get them back in: the same account is refused on any
+key. On a server that doesn't require Fluxer, the account isn't checked, so
+somebody who makes a new key can join again. SixM doesn't use addresses or
+hardware to recognise people. `unban` lifts the key and the account together.
+Bans are kept in
 `bans.json` beside the settings file. Keep it private, don't share it between
 servers, and edit it only while the server is stopped. If the file can't be
 read, the server says so at startup and in `bans`, leaves it as it is, and the
 saved bans **don't** hold until you repair it. If a ban can't be saved, you are
-told, and it holds until the restart.
+told, and it holds until the restart. Don't go back to a server from before
+account bans with a list that has one: it treats the whole file as unreadable,
+so **none** of your bans hold, not only the account ones.
 
 ### Admin tags
 
@@ -209,7 +216,7 @@ Stop moderation to disable these commands and other moderation tools.
 | `world` | none | Clock, rate, weather hash or local mode, and ambient state. |
 | `time` | `HH:MM` | Set the clock to 00:00–23:59, resetting seconds. |
 | `weather` | none; `cycle`; or optional `instant` followed by a name, `0x` hash or `none` | Report the weather cycle, resume it, or stop it and request a fixed type or local weather. A normal change may wait for the current blend. Use `weather instant rain` for an immediate change. |
-| `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. |
+| `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. Off: in free roam the games also share none of their own. |
 | `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
 | `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |

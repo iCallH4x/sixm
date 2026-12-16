@@ -180,6 +180,13 @@ pub fn set_engine(m: &Mod, vehicle: Guid, on: bool) {
     m.call(n::SET_VEHICLE_ENGINE_ON, &Args::new().guid(vehicle).bool(on).bool(true).bool(!on));
 }
 
+/// Lets a seated driver start `vehicle` again after [`set_engine`] switched it off. The engine
+/// stays as it is now.
+pub fn allow_engine_start(m: &Mod, vehicle: Guid) {
+    let on = engine_running(m, vehicle);
+    m.call(n::SET_VEHICLE_ENGINE_ON, &Args::new().guid(vehicle).bool(on).bool(true).bool(false));
+}
+
 /// Keeps a copy of someone's car in one piece: what breaks off it is its
 /// owner's game's to say (only body health and broken parts are shared, in
 /// `damage`), and pieces broken off here only differ from theirs. Parts torn off copies also faulted the game.
@@ -1009,6 +1016,41 @@ pub fn weapon(m: &Mod, ped: Guid) -> u64 {
     m.call(n::_GET_PED_CURRENT_HELD_WEAPON, &Args::new().guid(ped)).map_or(0, |r| u64::from(r.uint()))
 }
 
+/// The places a ped carries a weapon that are looked at. A drawn one was at
+/// 0 and a stowed rifle at 9 (live 2026-12-16); none was seen past that.
+const CARRIED_AT: std::ops::Range<i32> = 0..25;
+
+/// Where `weapon` is carried, given what each place holds.
+fn carried_at(weapon: u64, holds: impl Fn(i32) -> Option<u64>) -> Option<i32> {
+    CARRIED_AT.into_iter().find(|&at| holds(at) == Some(weapon))
+}
+
+#[test]
+fn a_weapon_is_found_in_the_hand_or_stowed() {
+    let holds = |at| match at { 0 => Some(0x29e4_8687), 2 => Some(0x6370_1876), 9 => Some(0x13a8_dc79), _ => None };
+    assert_eq!(carried_at(0x29e4_8687, holds), Some(0));
+    assert_eq!(carried_at(0x13a8_dc79, holds), Some(9));
+    assert_eq!(carried_at(0x362c_337e, holds), None);
+}
+
+/// Takes `weapon` from `ped`, in the hand or stowed. None: it carries none
+/// that could be found; false: the game would not say which one it is.
+/// `_REMOVE_WEAPON_FROM_PED_BY_GUID(ped, &guid, 0)`, checked live.
+pub fn remove_weapon(m: &Mod, ped: Guid, weapon: u64) -> Option<bool> {
+    let at = carried_at(weapon, |at| {
+        let mut hash = 0u64;
+        m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false))
+            .is_some_and(|r| r.bool())
+            .then_some(hash & 0xffff_ffff)
+    })?;
+    // The item's guid: two words were seen written, room is left for more.
+    let mut guid = [0u64; 8];
+    let known = m
+        .call(n::GET_PED_WEAPON_GUID_AT_ATTACH_POINT, &Args::new().guid(ped).ptr(guid.as_mut_ptr()).int(at).int(0))
+        .is_some_and(|r| r.bool());
+    Some(known && m.call(n::_REMOVE_WEAPON_FROM_PED_BY_GUID, &Args::new().guid(ped).ptr(guid.as_mut_ptr()).int(0)).is_some())
+}
+
 /// Puts `weapon` in `ped`'s hand; false while the ped does not have it yet,
 /// having asked for it (it arrives some frames later: call again). Checked live.
 pub fn set_weapon(m: &Mod, ped: Guid, weapon: u64) -> bool {
@@ -1034,6 +1076,32 @@ pub(crate) fn equip(m: &Mod, ped: Guid, weapon: u64, request: bool) -> bool {
 pub fn give_weapon(m: &Mod, ped: Guid, weapon: u32) {
     let args = Args::new().guid(ped).u64(0).u64(0).u64(weapon.into()).u64(0).u64(0).u64(0).u64(0).int(0);
     m.call(n::_GIVE_WEAPON_TO_PED_BY_DESCRIPTOR, &args);
+}
+
+/// Raises the ammo for `weapon`'s ammo type to `amount`, or with none to the
+/// most the ped may carry (the game never lowers it this way). From Kerosene's `fillAmmo` (docs/CREDITS.md):
+/// 9999, which the game cuts to its own limit, when that can't be read.
+/// False for a weapon that takes no ammo (a knife, a bat), and when the count
+/// didn't change (it already had that much or more).
+pub fn fill_ammo(m: &Mod, ped: Guid, weapon: u32, amount: Option<i32>) -> bool {
+    let Some(kind) = m.call(n::GET_PED_AMMO_TYPE_FROM_WEAPON, &Args::new().guid(ped).uint(weapon)).map(|r| r.uint()) else { return false };
+    if kind == 0 { return false; }
+    let amount = amount.unwrap_or_else(|| {
+        let mut most = 0i32;
+        m.call(n::GET_MAX_AMMO, &Args::new().guid(ped).ptr(&raw mut most).uint(weapon));
+        if most > 0 { most } else { 9999 }
+    });
+    // The game only ever raises the count this way (80 stays 80 when 5 is asked), so
+    // true means it changed: read before and after where the count can be read.
+    let count = || m.call(n::GET_PED_AMMO_BY_TYPE, &Args::new().guid(ped).uint(kind)).map(|r| r.int());
+    let before = count();
+    if m.call(n::SET_PED_AMMO_BY_TYPE, &Args::new().guid(ped).uint(kind).int(amount).int(0)).is_none() {
+        return false;
+    }
+    match (before, count()) {
+        (Some(was), Some(now)) => now != was,
+        _ => true,
+    }
 }
 
 /// How far along the camera's view the aim point is taken to be (m).
@@ -1401,8 +1469,12 @@ mod ped_task_gate;
 /// the title, and its task helper then faults reading the ped back
 /// (title+0x13B42CF; larp lets that fault pass a few times a run).
 pub fn can_take_task(m: &Mod, ped: Guid) -> bool {
+    task_block(m, ped).is_none()
+}
+
+pub(crate) fn task_block(m: &Mod, ped: Guid) -> Option<&'static str> {
     use ped_task_gate::Condition::*;
-    ped_task_gate::ready(|condition| match condition {
+    ped_task_gate::block(|condition| match condition {
         Present => existence(m, ped),
         DeadOrDying => m.call(n::IS_PED_DEAD_OR_DYING, &Args::new().guid(ped).bool(true)).map(|r| r.bool()),
         Ragdoll => m.call(n::IS_PED_RAGDOLL, &Args::new().guid(ped)).map(|r| r.bool()),
@@ -1414,6 +1486,27 @@ pub fn can_take_task(m: &Mod, ped: Guid) -> bool {
 /// Whether `ped` is ragdolled (`IS_PED_RAGDOLL`).
 pub fn is_ragdoll(m: &Mod, ped: Guid) -> bool {
     m.call(n::IS_PED_RAGDOLL, &Args::new().guid(ped)).is_some_and(|r| r.bool())
+}
+
+/// Whether `ped` is getting up from the ground (`IS_PED_GETTING_UP`).
+pub fn getting_up(m: &Mod, ped: Guid) -> bool {
+    m.call(n::IS_PED_GETTING_UP, &Args::new().guid(ped)).is_some_and(|r| r.bool())
+}
+
+/// How `ped`'s body is, for the fight log: `dead`, `rag` (ragdolled), `up`
+/// (getting up), `fall`, or `ok`.
+pub fn body(m: &Mod, ped: Guid) -> &'static str {
+    if is_dead(m, ped) {
+        "dead"
+    } else if is_ragdoll(m, ped) {
+        "rag"
+    } else if getting_up(m, ped) {
+        "up"
+    } else if is_falling(m, ped) {
+        "fall"
+    } else {
+        "ok"
+    }
 }
 
 /// Triggers Euphoria ragdoll (`CTaskNMRelax`) on `ped` via `GIVE_PED_NM_MESSAGE`
@@ -1463,12 +1556,3 @@ pub fn block_events(m: &Mod, ped: Guid, block: bool) {
 #[cfg(test)]
 #[path = "world_retirement_tests.rs"]
 mod retirement_tests;
-
-/// The most wanted the player can get (`GET_MAX_WANTED_LEVEL`).
-pub fn max_wanted(m: &Mod) -> Option<i32> {
-    m.call(n::GET_MAX_WANTED_LEVEL, &Args::new()).map(|r| r.int())
-}
-
-pub fn set_max_wanted(m: &Mod, level: i32) {
-    m.call(n::SET_MAX_WANTED_LEVEL, &Args::new().int(level));
-}

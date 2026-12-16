@@ -41,11 +41,14 @@ use character_names::Claims;
 pub struct BuildPolicy {
     pub min_build: u32,
     pub refuse: bool,
+    /// Only games on this server's own build get in, newer ones neither.
+    /// `min_build` and `refuse` say nothing then.
+    pub same: bool,
 }
 
 impl Default for BuildPolicy {
     fn default() -> Self {
-        Self { min_build: crate::BUILD, refuse: false }
+        Self { min_build: crate::BUILD, refuse: false, same: false }
     }
 }
 
@@ -55,7 +58,16 @@ impl BuildPolicy {
         self.min_build.min(crate::BUILD)
     }
 
+    /// What a game on another build than this server's is turned away
+    /// with, where only the server's own is let in.
+    fn other_build(self, build: Option<u32>) -> Option<String> {
+        (self.same && build != Some(crate::BUILD)).then(|| crate::same_build::refusal(crate::BUILD, build))
+    }
+
     fn notice(self, build: Option<u32>) -> Option<String> {
+        if self.same {
+            return None;
+        }
         let min = self.minimum();
         if min == 0 || build.is_some_and(|n| n >= min) {
             return None;
@@ -91,6 +103,10 @@ pub struct ServerOptions {
     /// For tests: behave as if behind a home router.
     pub behind_router: bool,
     pub held: bool,
+    /// Wanted levels in free roam (`wanted` in server.toml, on by default).
+    /// Off: the welcome leaves out [`crate::world::SHARED_WANTED`], and the
+    /// games keep the police away as on a server from before it.
+    pub wanted: bool,
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
@@ -105,16 +121,25 @@ pub struct FluxerOptions {
     pub required: bool,
 }
 
-/// How many messages a player may send in a burst, and how often the
-/// allowance grows by one: past it, they are dropped (the player is told).
+/// How many message units a player may spend in a burst, and how often
+/// one unit comes back. Larger script events and commands spend more units.
 #[derive(Clone, Copy, Debug)]
 pub struct Limit {
     pub burst: f32,
     pub every: Duration,
 }
 
+/// Longest event name accepted from a player. Event arguments carry data;
+/// names are only identifiers and must stay cheap to route and report.
+pub const MAX_EVENT_NAME_BYTES: usize = 128;
+
+/// Larger events and commands spend more of the existing per-player
+/// allowance instead of receiving the same cost as a tiny message.
+const SCRIPT_MESSAGE_BYTES_PER_TOKEN: usize = 16 * 1024;
+const CLIENT_MESSAGE_READ_AHEAD: usize = 8;
+
 impl Default for Limit {
-    /// 60 at once, then 20 a second.
+    /// 60 small messages at once, then 20 a second.
     fn default() -> Self {
         Limit { burst: 60.0, every: Duration::from_millis(50) }
     }
@@ -177,7 +202,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, fluxer: None }
+        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, fluxer: None }
     }
 }
 
@@ -235,7 +260,7 @@ fn lost(error: &str, still: Option<Duration>) -> String {
 
 /// What a client whose connection just went had still said: a goodbye and the
 /// end of the connection can come together, and either may be seen first.
-async fn last_words(incoming: &mut mpsc::UnboundedReceiver<Result<Option<ClientMsg>, Error>>) -> Option<String> {
+async fn last_words(incoming: &mut mpsc::Receiver<Result<Option<ClientMsg>, Error>>) -> Option<String> {
     let words = async {
         while let Some(Ok(Some(msg))) = incoming.recv().await {
             match msg {
@@ -256,6 +281,7 @@ pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 
 #[path = "admin_moves.rs"]
 mod admin_moves;
+mod wanted;
 pub use admin_moves::Moves;
 
 struct Peer {
@@ -275,6 +301,9 @@ struct Peer {
     tx: mpsc::UnboundedSender<ServerMsg>,
     /// Where their last state put them.
     pos: Option<[f32; 3]>,
+    /// The weapon in hand their last state said, 0 for none known. Their
+    /// game's claim: nothing here checks it against what they were given.
+    weapon: u64,
     /// When their state last went to everyone, however far.
     far_sent: Option<Instant>,
     last_state_seq: Option<u32>,
@@ -286,6 +315,7 @@ struct Peer {
     raw_pose: Option<([f32;3], Instant)>,
     driver_hold: Option<(u32, Instant)>,
     seat_parent: Option<u32>,
+    wanted: Option<wanted::Report>,
     passenger_at: Option<Instant>,
     driver_at: Option<Instant>,
     /// The seat of their last admitted link ([`crate::proto::NO_SEAT`] if none).
@@ -320,6 +350,8 @@ struct Peer {
     mod_bits: u32,
     /// The SixM build the game said it is (none: one older than that hello field).
     build: Option<u32>,
+    // At most one receipt per victim. Replaced with the connection.
+    shove_due: Option<(u32,u64,u32,Instant)>,
     mod_view: u64,
     on_foot: bool,
     /// By their last state here; not before the first one.
@@ -461,6 +493,8 @@ impl ObjectRelay {
 
 struct Hub {
     held: bool,
+    /// [`ServerOptions::wanted`].
+    wanted: bool,
     things: things::Ledger,
     rules: HostRules,
     bans: bans::Bans,
@@ -492,6 +526,8 @@ struct Hub {
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
     object_relays: BTreeMap<u32, ObjectRelay>,
+    script_looks: VecDeque<u32>,
+    script_looks_sent: Instant,
     /// Zones whose games share none of their own people, traffic and parked
     /// cars: only what players and scripts put there is seen in one.
     quiet_zones: std::collections::BTreeSet<u32>,
@@ -536,6 +572,7 @@ impl Hub {
     fn remove_object(&mut self, id: u32) -> Option<NetObject> {
         self.grants.remove(&id);
         self.object_relays.remove(&id);
+        self.script_looks.retain(|queued| *queued != id);
         self.objects.remove(&id)
     }
     fn world_now(&self) -> World {
@@ -672,6 +709,7 @@ impl Hub {
             p.raw_pose=None;
             p.driver_hold=None;
             p.seat_parent=None;
+            p.wanted=None;
             p.passenger_at=None;
             p.driver_at=None;
             p.population = None;
@@ -1173,6 +1211,36 @@ impl Handle {
             if !h.bans.remove(id) { return "No such ban.".into() }
             return self.save_bans(h, src, format!("Removed ban {id}."));
         }
+        // `ban fluxer:<id>` in the server window: an account, online or not.
+        if action == "ban" && src == 0 && id == 0 {
+            let Some(account) = selected
+                .and_then(|s| s.strip_prefix("fluxer:"))
+                .filter(|a| crate::fluxer::valid_id(a))
+            else {
+                return "Use ban fluxer:<id> [reason].".into();
+            };
+            let held = h.bans.holding("", Some(account));
+            let Some(n) = held.or_else(|| {
+                h.bans
+                    .add_signed(String::new(), Some(account.into()), "", "console", reason)
+            }) else {
+                return "Ban not added.".into();
+            };
+            for p in h
+                .peers
+                .values()
+                .filter(|p| p.fluxer.as_ref().is_some_and(|a| a.id == account))
+            {
+                close_kicked(&p.conn, &format!("banned from this server. {reason}"));
+            }
+            if held.is_some() {
+                drop(h);
+                let result = format!("fluxer:{account} is already banned (ban {n}).");
+                (self.log)(format!("#{src}: {result}"));
+                return result;
+            }
+            return self.save_bans(h, src, format!("Banned fluxer:{account} (ban {n})."));
+        }
         let serial = session.unwrap_or_default();
         if action == "list" {
             if let Some(actor) = actor {
@@ -1193,7 +1261,20 @@ impl Handle {
             let by = actor.map_or_else(|| "console".into(), |p| format!("#{src} {}", p.info.name));
             let info = target.info.clone();
             let conn = target.conn.clone();
-            let Some(n) = h.bans.add(info.key, &info.name, &by, reason) else { return "Ban not added.".into() };
+            // Their Fluxer account too, where it was proved: a new key
+            // signed in with it is refused as well.
+            let fluxer = target.fluxer.as_ref().map(|a| a.id.clone());
+            // Another session of a banned account: that ban covers them.
+            if let Some(n) = h.bans.holding(&info.key, fluxer.as_deref()) {
+                close_kicked(&conn, &format!("banned from this server. {reason}"));
+                drop(h);
+                let result = format!("#{id} is already banned (ban {n}); disconnected.");
+                (self.log)(format!("#{src}: {result}"));
+                return result;
+            }
+            let Some(n) = h.bans.add_signed(info.key, fluxer, &info.name, &by, reason) else {
+                return "Ban not added.".into();
+            };
             // Still "kicked: ..." first: that is what every build shows and
             // doesn't reconnect after.
             close_kicked(&conn, &format!("banned from this server. {reason}"));
@@ -1297,6 +1378,13 @@ impl Handle {
         hub(&self.hub).peers.get(&id).map(|p| (p.info.clone(), p.pos))
     }
 
+    /// The weapon in hand (a hash) player `id`'s last state said. None when
+    /// there is no such player, none has been said yet, or their game did
+    /// not know one. It is their game's word, not checked here.
+    pub fn weapon(&self, id: u32) -> Option<u64> {
+        hub(&self.hub).peers.get(&id).map(|p| p.weapon).filter(|w| *w != 0)
+    }
+
     /// Player `id`'s key and checked Fluxer account, both of the one
     /// connection: `session`'s if given, and only while it is the one in.
     pub fn who(&self, id: u32, session: Option<u64>) -> Option<(String, Option<crate::fluxer::Account>)> {
@@ -1362,6 +1450,45 @@ impl Handle {
         let msg = msg?;
         let ServerMsg::Object { object } = &msg else { return None };
         Some(object.id)
+    }
+
+    /// Sets the looks of shared car `object` to `set` (kit, preset, parts and
+    /// dirt; version and model are the server's to fill in) and tells everyone
+    /// in its zone, its owner included, who bring their copies to it. Returns
+    /// the version now stored, or why not. Looks the car already has change
+    /// nothing and are not sent. A car whose owner's connection did
+    /// not agree to [`crate::world::CAR_LOOKS`] is refused, as its copy would
+    /// then differ from what the server holds.
+    pub fn set_car_looks(
+        &self,
+        object: u32,
+        set: crate::proto::VehicleLooks,
+    ) -> Result<u32, &'static str> {
+        let mut h = hub(&self.hub);
+        let owner = h.objects.get(&object).ok_or("no such object")?.owner;
+        match h.peers.get(&owner) {
+            None => return Err("its owner is not connected"),
+            Some(p) if p.mod_bits & crate::world::CAR_LOOKS == 0 => {
+                return Err("its owner's game is too old to take looks");
+            }
+            Some(_) => {}
+        }
+        let pending = h.script_looks.contains(&object);
+        if !pending && h.script_looks.len() >= 128 {
+            return Err("the script looks queue is full; try again");
+        }
+        let o = h.objects.get_mut(&object).ok_or("no such object")?;
+        let before = o.looks.as_ref().map(|l| l.version);
+        let version = o.set_looks(set)?;
+        if before != Some(version) && !pending {
+            h.script_looks.push_back(object);
+        }
+        Ok(version)
+    }
+
+    /// The looks stored for shared car `object`, if it has any.
+    pub fn car_looks(&self, object: u32) -> Option<crate::proto::VehicleLooks> {
+        hub(&self.hub).objects.get(&object)?.looks.clone()
     }
 
     /// Removes a shared object, whoever's it is.
@@ -1450,12 +1577,15 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         grants: BTreeMap::new(),
         objects: BTreeMap::new(),
         object_relays: BTreeMap::new(),
+        script_looks: VecDeque::new(),
+        script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
         event_limit: options.event_limit,
         character_names,
         fluxer: options.fluxer.clone().map(Arc::new),
         resources: BTreeMap::new(),
         held: options.held,
+        wanted: options.wanted,
         things: Default::default(),
         voice_policy: None,
         scripts: None,
@@ -1528,6 +1658,18 @@ async fn keep(shared: Shared, log: Log) {
         // Populations.
         let told: Vec<(u32, Option<u32>, u32)> = {
             let mut h = hub(&shared);
+            // One bounded zone-wide batch per second, even after a late
+            // keeper tick. An object appears once and carries its latest set.
+            if h.script_looks_sent.elapsed() >= Duration::from_secs(1) {
+                h.script_looks_sent = Instant::now();
+                for _ in 0..16 {
+                    let Some(id) = h.script_looks.pop_front() else { break };
+                    let Some(o) = h.objects.get(&id) else { continue };
+                    let zone = h.zone_of(o.owner);
+                    let update = ServerMsg::Object { object: o.clone() };
+                    h.tell_zone(zone, 0, &update);
+                }
+            }
             h.sync_things();
             let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
             let before: BTreeMap<u32, Option<u32>> = h.peers.iter().map(|(id, p)| (*id, p.population.and_then(|(l, _)| l))).collect();
@@ -1749,13 +1891,21 @@ impl Allowance {
 
     /// Takes one message's worth, if there is one.
     fn take(&mut self) -> bool {
+        self.take_many(1.0)
+    }
+
+    /// Takes `amount` message units, if they are available.
+    fn take_many(&mut self, amount: f32) -> bool {
         let Some(limit) = self.limit else { return true };
         let now = Instant::now();
         let grown = now.duration_since(self.at).as_secs_f32() / limit.every.as_secs_f32().max(0.001);
         self.left = (self.left + grown).min(limit.burst);
         self.at = now;
-        if self.left >= 1.0 {
-            self.left -= 1.0;
+        // Spending a full burst must remain possible with a small custom limit.
+        if limit.burst <= 0.0 { return false; }
+        let amount = amount.min(limit.burst);
+        if self.left >= amount {
+            self.left -= amount;
             true
         } else {
             false
@@ -1769,6 +1919,54 @@ impl Allowance {
             self.told = Some(Instant::now());
         }
         tell
+    }
+}
+
+fn valid_event_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_EVENT_NAME_BYTES
+        && name.chars().all(|c| !c.is_control())
+}
+
+// Leave room for the resource queue entry and channel bookkeeping in
+// one 256 KiB share. Waiting cannot make an oversized item fit.
+const MAX_SCRIPT_BODY: usize = 255 * 1024;
+fn script_message_tokens(message: &ClientMsg) -> Option<f32> {
+    let bytes = serde_json::to_vec(message).map_or(crate::proto::MAX_MESSAGE, |body| body.len());
+    (bytes <= MAX_SCRIPT_BODY).then(|| bytes.div_ceil(SCRIPT_MESSAGE_BYTES_PER_TOKEN).max(1) as f32)
+}
+
+#[cfg(test)]
+mod script_admission_tests {
+    use super::*;
+
+    #[test]
+    fn player_events_have_bounded_names_and_byte_costs() {
+        assert!(valid_event_name("chat:message"));
+        assert!(valid_event_name(&"x".repeat(MAX_EVENT_NAME_BYTES)));
+        assert!(!valid_event_name(""));
+        assert!(!valid_event_name("forged\nline"));
+        assert!(!valid_event_name(&"x".repeat(MAX_EVENT_NAME_BYTES + 1)));
+
+        let small = ClientMsg::Event {
+            name: "chat:message".into(),
+            args: vec!["hello".into()],
+        };
+        let large = ClientMsg::Event {
+            name: "chat:message".into(),
+            args: vec!["x".repeat(SCRIPT_MESSAGE_BYTES_PER_TOKEN).into()],
+        };
+        assert_eq!(script_message_tokens(&small), Some(1.0));
+        assert!(script_message_tokens(&large).unwrap() > 1.0);
+    }
+
+    #[test]
+    fn scripts_can_spend_a_small_burst_but_cannot_exceed_the_queue_share() {
+        let mut a = Allowance::new(Some(Limit { burst: 2., every: Duration::from_secs(60) }));
+        assert!(a.take_many(16.));
+        assert!(!a.take_many(16.));
+        let large = ClientMsg::Event { name: "example".into(), args: vec!["x".repeat(MAX_SCRIPT_BODY).into()] };
+        assert_eq!(script_message_tokens(&large), None);
     }
 }
 
@@ -2022,7 +2220,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
 // A bad optional push never vetoes otherwise valid damage.
 fn bounded_fall(mut impact: Impact) -> Impact {
     let [x,y,z] = impact.impulse;
-    if impact.ragdoll && !(impact.kind == ImpactKind::Melee && impact.damage > 0
+    if impact.ragdoll && !impact.valid_shove() && !(impact.kind == ImpactKind::Melee && impact.damage > 0
         && matches!(impact.target,EntityRef::Player(_))
         && z == 0.0 && x.hypot(y) <= 2.001)
     {
@@ -2046,6 +2244,29 @@ fn optional_fall_rejects_invalid_motion_without_losing_damage() {
     }
 }
 
+fn accepts_push(sender: u32, recipient: u32) -> bool {
+    sender & recipient & crate::world::SHOVE != 0
+}
+
+#[test]
+fn shove_requires_two_offers_and_no_damage() {
+    use crate::world::SHOVE;
+    for old in [0, crate::world::MAP] {
+        assert!(!accepts_push(old, SHOVE));
+        assert!(!accepts_push(SHOVE, old));
+    }
+    assert!(accepts_push(SHOVE, SHOVE));
+    let mut i = Impact::hit(2, ImpactKind::Push, 0, 0, [0.;3]);
+    i.ragdoll = true;
+    i.impulse = [1.,0.,0.];
+    assert!(bounded_fall(i).ragdoll);
+    i.damage = 1;
+    assert!(!i.valid_shove());
+    i.damage = 0;
+    i.impulse[2] = 1.;
+    assert!(!i.valid_shove());
+}
+
 /// Whose `impact` from player `from` is, or why it goes no further (an
 /// empty reason: dropped without a word, as an impact on one's own entity).
 fn check_impact(h: &Hub, from: u32, impact: &Impact) -> (u32, Option<String>) {
@@ -2063,6 +2284,14 @@ fn check_impact(h: &Hub, from: u32, impact: &Impact) -> (u32, Option<String>) {
         return (owner, Some("not a number".into()));
     }
     let mine = h.peers.get(&from).and_then(|p| p.pos);
+    if impact.player_push() {
+        let bits = |id| h.peers.get(&id).map_or(0, |p| p.mod_bits);
+        let present = |id| h.peers.get(&id).is_some_and(|p| p.alive && p.on_foot
+            && p.raw_pose.is_some_and(|(_,t)| t.elapsed() <= Duration::from_secs(2)));
+        if !present(from) || !present(owner) || !accepts_push(bits(from), bits(owner)) || !impact.valid_shove()
+            || !mine.zip(at).is_some_and(|(a,b)| dist(a,b) <= 4. && dist(b,impact.at) <= 4.)
+        { return (owner, Some(String::new())); }
+    }
     if let (Some(a), Some(b)) = (mine, at)
         && dist(a, b) > reach(impact.kind)
     {
@@ -2341,6 +2570,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         Some(crate::names::REFUSED.into())
     } else if hub(&shared).peers.values().filter(|p| p.info.key != key).count() >= max_players {
         Some("the server is full".into())
+    } else if let Some(other) = builds.other_build(build) {
+        Some(other)
     } else if builds.refuse {
         warning.take()
     } else {
@@ -2404,8 +2635,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         if h.rules.blocks(&name) { return Err(crate::names::REFUSED.into()); }
         let claimed_key = key;
         let key = if proven {
-            let Hub { bans, whitelist, .. } = &mut *h;
-            whitelist.admit(bans, &claimed_key, &name, is_admin(&admins, &claimed_key, account.as_ref()))?;
+            let Hub {
+                bans, whitelist, ..
+            } = &mut *h;
+            // The account is known only where the pass was checked, as for admins.
+            let fluxer = account.as_ref().map(|a| a.id.as_str());
+            whitelist.admit(
+                bans,
+                &claimed_key,
+                fluxer,
+                &name,
+                is_admin(&admins, &claimed_key, account.as_ref()),
+            )?;
             claimed_key.clone()
         } else {
             h.bans.check(&claimed_key)?;
@@ -2428,9 +2669,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
+        let bits = welcome_bits(mod_v1, h.wanted);
         let mut welcome = ServerMsg::Welcome {
             id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
-            objects: Vec::new(), resources, street_session, things, mod_v1: crate::world::accepted(mod_v1), vehicle_looks: Some(true),
+            objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
+            same_build: builds.same.then_some(crate::BUILD),
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         // A Fluxer name is the account's, not a character name to claim.
@@ -2482,6 +2725,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             conn: conn.clone(),
             tx,
             pos: None,
+            weapon: 0,
             far_sent: None,
             last_state_seq: None,
             street_session,
@@ -2490,6 +2734,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             raw_pose:None,
             driver_hold:None,
             seat_parent: None,
+            wanted: None,
             passenger_at: None,
             driver_at: None,
             seat: crate::proto::NO_SEAT,
@@ -2508,8 +2753,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
             said: None,
-            mod_bits: crate::world::accepted(mod_v1).unwrap_or(0),
+            mod_bits: bits.unwrap_or(0),
             build,
+            shove_due: None,
             mod_view: 1,
             on_foot: false,
             alive: false,
@@ -2549,6 +2795,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             log(format!("Fluxer account accepted: {}", account.id));
         }
     }
+    let mut welcome = welcome;
+    let negotiated = match &welcome {
+        ServerMsg::Welcome { mod_v1, .. } => mod_v1.unwrap_or(0),
+        _ => unreachable!(),
+    };
+    project_looks(&mut welcome, negotiated);
     let sent = write_msg(&mut send, &welcome).await;
     drop(welcome);
     if let Err(e) = sent {
@@ -2578,7 +2830,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         if !notices.is_empty() || greeting.is_some() {
             if has_chat {
                 let until = tokio::time::Instant::now() + Duration::from_secs(2);
-                while let Ok(Some(msg)) = tokio::time::timeout_at(until, rx.recv()).await {
+                while let Ok(Some(mut msg)) = tokio::time::timeout_at(until, rx.recv()).await {
+                    project_looks(&mut msg, negotiated);
                     if write_update(&mut send, &msg).await.is_err() {
                         return;
                     }
@@ -2597,14 +2850,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 return;
             }
         }
-        while let Some(msg) = rx.recv().await {
+        while let Some(mut msg) = rx.recv().await {
+            project_looks(&mut msg, negotiated);
             if write_update(&mut send, &msg).await.is_err() {
                 break;
             }
         }
     });
-    let mut incoming = crate::proto::reader::<ClientMsg>(recv);
+    let mut incoming = crate::proto::bounded_client_reader(recv, negotiated, CLIENT_MESSAGE_READ_AHEAD);
     let mut allowance = Allowance::new(hub(&shared).event_limit);
+    let mut last_shove: Option<std::time::Instant> = None;
     let mut impacts = Allowance::new(Some(IMPACT_LIMIT));
     let mut pings = Allowance::new(Some(PING_LIMIT));
     // Their big resources go one after another, each read when its turn comes.
@@ -2615,6 +2870,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut vehicle_looks = Allowance::new(Some(Limit { burst: 24.0, every: Duration::from_millis(150) }));
     let mut actions = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(500) }));
     let mut samples = Allowance::new(Some(Limit { burst: 2.0, every: Duration::from_millis(200) }));
+    let mut stars = Allowance::new(Some(Limit { burst: 3.0, every: Duration::from_millis(250) }));
     let mut looks = Allowance::new(Some(Limit { burst: 8.0, every: Duration::from_millis(250) }));
     let mut deaths = Deaths::new();
     // Each resource asked for on this connection: the hash of it, how often.
@@ -2627,6 +2883,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         tokio::select! {
             msg = incoming.recv() => match msg.unwrap_or(Ok(None)) {
                 Ok(Some(msg)) => match msg {
+                    ClientMsg::Wanted { object, level } => {
+                        if stars.take() && level <= 6 {
+                            hub(&shared).report_wanted(id, session, object, level);
+                        }
+                    }
                     ClientMsg::Things { action } => {
                         if actions.take() { hub(&shared).thing_action(id, session, action); }
                     }
@@ -2637,10 +2898,25 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(peer) = hub(&shared).peers.get_mut(&id) { peer.voice_wideband = true; }
                     }
                     m @ (ClientMsg::Event { .. } | ClientMsg::Command { .. }) => {
-                        if !allowance.take() {
+                        let valid_name =
+                            !matches!(&m, ClientMsg::Event { name, .. } if !valid_event_name(name));
+                        let Some(cost) = script_message_tokens(&m) else {
+                            // Account for rejected bytes as well, but give the permanent reason.
+                            let _ = allowance.take_many(f32::MAX);
+                            if allowance.tell() {
+                                send_to(&shared, id, ServerMsg::Notice { text: "script message too large: maximum 255 KiB encoded".into() });
+                            }
+                            continue;
+                        };
+                        if !allowance.take_many(cost) {
                             if allowance.tell() {
                                 log(format!("#{id} is sending too much: dropping"));
                                 send_to(&shared, id, ServerMsg::Notice { text: "you are sending too much: wait a moment".into() });
+                            }
+                        } else if !valid_name {
+                            if allowance.tell() {
+                                log(format!("#{id} sent an invalid event name: dropping"));
+                                send_to(&shared, id, ServerMsg::Notice { text: "invalid event name: dropping".into() });
                             }
                         } else if let Some(s) = scripts() {
                             match m {
@@ -2709,12 +2985,33 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             }
                         }
                     }
+                    ClientMsg::ShovePose { to, contact, seq } => {
+                        let mut h=hub(&shared);
+                        let Some(p)=h.peers.get(&id).filter(|p|p.session==session) else {continue};
+                        let Some((sender,original,token,at))=p.shove_due else {continue};
+                        if (sender,token)!=(to,contact) || at.elapsed()>Duration::from_millis(500)
+                            || h.zone_of(to)!=h.zone_of(id) {continue}
+                        if let Some(q)=h.peers.get(&to).filter(|q|q.session==original)
+                            && accepts_push(p.mod_bits,q.mod_bits) {
+                            let _=q.tx.send(ServerMsg::ShovePose {from:id,contact,seq});
+                            if let Some(p)=h.peers.get_mut(&id) {p.shove_due=None;}
+                        }
+                    }
                     ClientMsg::Impact { impact } => {
                         if !impacts.take() {
                             continue;
                         }
+                        if impact.player_push() {
+                            if impact.shove_id.is_none() || !impact.valid_shove() || last_shove.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) { continue; }
+                            last_shove = Some(std::time::Instant::now());
+                        }
                         let mut impact = bounded_fall(impact);
-                        let (owner, problem) = check_impact(&hub(&shared), id, &impact);
+                        let (owner, problem, original_session) = {
+                            let h = hub(&shared);
+                            let (owner,problem) = check_impact(&h,id,&impact);
+                            let original = if impact.player_push() { h.peers.get(&owner).map(|p|p.session) } else { None };
+                            (owner,problem,original)
+                        };
                         if let Some(problem) = problem {
                             if !problem.is_empty() {
                                 log(format!("#{id}'s impact dropped: {problem}"));
@@ -2729,11 +3026,26 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 Ok(Ok(false)) => continue,
                                 Ok(Ok(true)) => (),
                                 _ => {
+                                    if impact.player_push() { continue; }
                                     // Preserve existing damage behaviour but not optional motion.
                                     impact.ragdoll = false;
                                     impact.impulse = [0.;3];
                                 }
                             }
+                        }
+                        if impact.player_push() {
+                            let Some(contact) = impact.shove_id else { continue };
+                            // A resource can yield across a reconnect or zone change.
+                            // Check both generations and deliver under the same lock.
+                            let mut h=hub(&shared);
+                            if h.peers.get(&id).map(|p|p.session)!=Some(session)
+                                || check_impact(&h,id,&impact).1.is_some() { continue; }
+                            if let Some(peer)=h.peers.get_mut(&owner)
+                                && Some(peer.session)==original_session
+                                && peer.tx.send(ServerMsg::Impact {from:id,impact}).is_ok() {
+                                peer.shove_due=Some((id,session,contact,Instant::now()));
+                            }
+                            continue;
                         }
                         impact.damage = impact.damage.clamp(0, 10_000);
                         if send_to(&shared, owner, ServerMsg::Impact { from: id, impact }) && impact.damage > 0 {
@@ -2812,8 +3124,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if me.conn.stable_id() != conn.stable_id() { continue; }
                         let zone = me.zone;
                         let visible = h.objects.get(&object).is_some_and(|o| o.street.is_none() || h.object_relays.contains_key(&object));
+                        // Do not let a pre-publication owner read replace a
+                        // newer explicit set still waiting in the batch.
+                        if h.script_looks.contains(&object) { continue; }
                         let Some(o) = h.objects.get_mut(&object) else { continue };
-                        if o.cache_looks(id, looks) != crate::proto::LooksCacheResult::Updated { continue; }
+                        if o.cache_peer_looks(id, looks, negotiated) != crate::proto::LooksCacheResult::Updated { continue; }
                         let update = ServerMsg::Object { object: o.clone() };
                         if visible {
                             h.tell_zone(zone, 0, &update);
@@ -2984,6 +3299,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             peer.raw_pose=Some((raw,Instant::now()));
                             peer.last_state_seq=Some(state.seq);
                             peer.mobility.sample(state.time, state.flags);
+                            if peer.seat_parent != admitted || !peer.alive || state.flags & crate::proto::flags::IN_VEHICLE == 0 {
+                                peer.wanted = None;
+                            }
                             peer.seat_parent=admitted;
                             let driving=crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
                             peer.driver_at=(admitted.is_some() && state.seat == -1 && state.flags & driving == driving).then(Instant::now);
@@ -2997,6 +3315,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             peer.car=(state.vehicle!=0 && state.flags & crate::proto::flags::IN_VEHICLE!=0)
                                 .then(|| (state.vehicle, state.seat==-1 && state.flags & driving==driving, state.seat, Instant::now()));
                             peer.pos=Some(state.pos);
+                            peer.weapon=state.weapon;
                             peer.heading=state.heading;
                             let before=peer.things_ready;
                             peer.things_ready=things::pose(before,peer.alive);
@@ -3091,6 +3410,26 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     Ok(())
 }
 
+fn project_looks(msg: &mut ServerMsg, bits: u32) {
+    let project = |o: &mut NetObject| {
+        if let Some(looks) = &mut o.looks { looks.for_peer(bits); }
+    };
+    match msg {
+        ServerMsg::Welcome { objects, .. } => objects.iter_mut().for_each(project),
+        ServerMsg::Object { object } => project(object),
+        _ => {}
+    }
+}
+
+/// The optional features this server takes up with a game that offered
+/// `offered`. Without wanted levels it leaves out SHARED_WANTED: the game
+/// then keeps the police away, as on a server from before them.
+fn welcome_bits(offered: Option<u32>, wanted: bool) -> Option<u32> {
+    let bits = crate::world::accepted(offered)?;
+    let bits = if wanted { bits } else { bits & !crate::world::SHARED_WANTED };
+    (bits != 0).then_some(bits)
+}
+
 fn join_zone(key: &str, held: Option<(&str, u32)>) -> u32 {
     match held {
         Some((owner, zone)) if owner == key => zone,
@@ -3131,6 +3470,19 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
 }
 
 #[test]
+fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
+    use crate::world::{CAR_LOOKS, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, SHOVE, offer};
+    let all = offer();
+    assert_eq!(welcome_bits(all, true), all);
+    assert_ne!(welcome_bits(all, true).unwrap() & SHARED_WANTED, 0);
+    assert_eq!(welcome_bits(all, false), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), true), Some(SHARED_WANTED));
+    assert_eq!(welcome_bits(Some(SHARED_WANTED), false), None, "nothing left: as an old server");
+    assert_eq!(welcome_bits(None, true), None);
+    assert!(ServerOptions::default().wanted, "on by default");
+}
+
+#[test]
 fn build_policy_covers_missing_old_equal_newer_and_off() {
     let policy = BuildPolicy::default();
     assert!(!policy.refuse);
@@ -3141,10 +3493,25 @@ fn build_policy_covers_missing_old_equal_newer_and_off() {
     assert!(policy.notice(Some(crate::BUILD)).is_none());
     assert!(policy.notice(Some(crate::BUILD + 1)).is_none());
     assert!(BuildPolicy { min_build: old, ..policy }.notice(Some(old)).is_none());
-    let too_high = BuildPolicy { min_build: u32::MAX, refuse: true };
+    let too_high = BuildPolicy { min_build: u32::MAX, refuse: true, same: false };
     assert!(too_high.notice(Some(crate::BUILD + 1)).is_none());
-    let off = BuildPolicy { min_build: 0, refuse: true };
+    let off = BuildPolicy { min_build: 0, refuse: true, same: false };
     assert!(off.notice(None).is_none() && off.notice(Some(0)).is_none());
+    assert!(policy.other_build(Some(old)).is_none() && policy.other_build(None).is_none(), "any build, unless asked");
+}
+
+#[test]
+fn a_server_for_its_own_build_turns_every_other_away() {
+    let same = BuildPolicy { same: true, ..BuildPolicy::default() };
+    assert!(same.other_build(Some(crate::BUILD)).is_none());
+    for other in [Some(crate::BUILD - 1), Some(crate::BUILD + 1), None] {
+        let said = same.other_build(other).unwrap();
+        assert_eq!(crate::same_build::wanted(&said), Some(crate::BUILD), "{said}");
+    }
+    // One answer only: no second message about an old build.
+    assert!(same.notice(Some(crate::BUILD - 1)).is_none() && same.notice(None).is_none());
+    // A chosen minimum does not open it to other builds.
+    assert!(BuildPolicy { min_build: 0, ..same }.other_build(Some(crate::BUILD + 1)).is_some());
 }
 
 #[test]
@@ -3153,6 +3520,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
     let envelope = |objects| ServerMsg::Welcome {
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
+        same_build: None,
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
     let all: Vec<_> = (0..4992u32).map(|i| NetObject { auto_place: false,
@@ -3239,9 +3607,9 @@ mod last_words_tests {
     fn a_goodbye_still_waiting_is_heard_when_the_connection_goes() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let after = |said: Vec<Result<Option<ClientMsg>, Error>>| {
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(16);
             for s in said {
-                tx.send(s).unwrap();
+                tx.try_send(s).unwrap();
             }
             drop(tx);
             rt.block_on(last_words(&mut rx))
@@ -3336,3 +3704,70 @@ fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
 #[cfg(test)]
 #[path = "crowd_meter.rs"]
 pub(crate) mod crowd_meter;
+
+#[cfg(test)]
+mod car_looks_tests {
+    use super::*;
+
+    #[test]
+    fn looks_are_not_set_on_a_car_whose_owner_is_not_connected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 2, ..Default::default() };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let car: NetObject = serde_json::from_str(r#"{"id":8,"owner":99,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#).unwrap();
+        hub(&server.hub).objects.insert(8, car);
+        let set = crate::proto::VehicleLooks { kit: 5, parts: vec![(1, 2)], ..Default::default() };
+        assert_eq!(server.handle().set_car_looks(8, set), Err("its owner is not connected"));
+        assert_eq!(server.handle().car_looks(8), None);
+    }
+
+    #[test]
+    fn large_look_handover_keeps_full_revision_and_projects_only_old_peers() {
+        use crate::proto::{VehicleLooks, LooksCacheResult, VEHICLE_LOOKS_SLOT_LIVERY};
+        use crate::world::LARGE_LOOKS;
+        let bits = welcome_bits(Some(LARGE_LOOKS), false).unwrap();
+        let old = welcome_bits(None, false).unwrap_or(0);
+        let mut object: NetObject = serde_json::from_str(r#"{"id":8,"owner":2,"kind":"vehicle","model":77,"pos":[0,0,0],"heading":0}"#).unwrap();
+        let mut look = VehicleLooks { version: 1, model: 77, parts: (1..256).map(|i| (i, i)).collect(), ..Default::default() };
+        look.parts.push((VEHICLE_LOOKS_SLOT_LIVERY, 500));
+        assert_eq!(object.cache_looks(2, look.clone()), LooksCacheResult::Updated);
+        object.assign_owner(3);
+        let full = look.canonicalized();
+        assert_eq!(object.looks.as_ref(), Some(&full));
+        let mut upload = full.clone();
+        upload.for_peer(old);
+        assert_eq!(upload.parts, full.parts[..64]);
+        assert_eq!(upload.parts[0], (VEHICLE_LOOKS_SLOT_LIVERY, 500));
+        assert!(!upload.parts_complete);
+        let mut hello = ServerMsg::Welcome { id: 3, players: vec![], world: World::default(),
+            objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
+            mod_v1: None, vehicle_looks: Some(true), same_build: None };
+        project_looks(&mut hello, old);
+        let ServerMsg::Welcome { objects, .. } = hello else { panic!() };
+        assert_eq!(objects[0].looks.as_ref(), Some(&upload));
+        for (mask, expected) in [(old, &upload), (bits, &full)] {
+            let mut update = ServerMsg::Object { object: object.clone() };
+            project_looks(&mut update, mask);
+            let ServerMsg::Object { object } = update else { panic!() };
+            assert_eq!(object.looks.as_ref(), Some(expected));
+        }
+        upload.version = 2;
+        assert_eq!(object.cache_peer_looks(3, upload.clone(), old), LooksCacheResult::Unchanged);
+        assert_eq!(object.looks.as_ref(), Some(&full));
+        upload.parts[0].1 = 501;
+        upload.parts.pop(); // legacy omission is not a removal
+        upload.dirt_level = Some(15);
+        assert_eq!(object.cache_peer_looks(3, upload.clone(), old), LooksCacheResult::Updated);
+        let merged = object.looks.as_ref().unwrap();
+        assert_eq!(merged.parts[0], (VEHICLE_LOOKS_SLOT_LIVERY, 501));
+        assert_eq!(merged.parts[1..], full.parts[1..]);
+        assert!(merged.parts_complete);
+        assert_eq!(merged.dirt_level, Some(15));
+        upload.version = 3;
+        upload.preset = 23;
+        assert_eq!(object.cache_peer_looks(3, upload, old), LooksCacheResult::Rejected);
+        look.version = 3;
+        assert_eq!(object.cache_looks(2, look.clone()), LooksCacheResult::Rejected);
+        assert_eq!(object.cache_peer_looks(3, look, bits), LooksCacheResult::Updated);
+    }
+}

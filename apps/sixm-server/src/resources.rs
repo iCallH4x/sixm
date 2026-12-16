@@ -39,7 +39,10 @@
 //! - events `player_joined(player)`, `player_left(player)`,
 //!   `player_died(player, death)`, `player_respawned(player)`,
 //!   `resource_started(name)`, and `impact(from, impact)` when a player hits,
-//!   shoots or shoves someone else's entity (returning `false` cancels it).
+//!   shoots or shoves someone else's entity (returning `false` cancels it),
+//!   and `command(from, name, args)` when a player runs a command (`return
+//!   false, "why"` refuses it, and they are shown why; the console is never
+//!   asked).
 //!
 //! A command line from a player (`/name args` they typed that no client
 //! script took) runs the resource command `name` with the player as the
@@ -50,13 +53,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
-use mlua::{Lua, Value, Variadic};
+use mlua::{Lua, LuaSerdeExt, Value, Variadic};
 use serde::Deserialize;
 use sixm_script::{Json, Limits, Vm, to_json};
 
@@ -106,8 +110,171 @@ impl Manifest {
     }
 }
 
+/// How many characters of a handler's reason for refusing a command the player is shown.
+const MOST_REASON: usize = 200;
+
+#[derive(Default)]
+struct RefusalLog {
+    since: Option<Instant>,
+    logged: u8,
+    suppressed: u64,
+}
+impl RefusalLog {
+    fn note(&mut self, now: Instant) -> (bool, u64) {
+        let mut summary = 0;
+        if self.since.is_none_or(|start| now.saturating_duration_since(start) >= Duration::from_secs(1)) {
+            self.since = Some(now);
+            self.logged = 0;
+            summary = std::mem::take(&mut self.suppressed);
+        }
+        let allowed = self.logged < 8;
+        if allowed {
+            self.logged += 1;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+        (allowed, summary)
+    }
+}
+
+fn refusal_text(s: &str, max: usize) -> String {
+    s.trim().chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
 fn yes() -> bool {
     true
+}
+
+/// Player-originated work retained for the resource thread, including a
+/// fixed charge for each queue entry's allocation and channel bookkeeping.
+const PLAYER_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+const PLAYER_QUEUE_ITEM_BYTES: usize = 256;
+
+// Verified players keep their numeric id across reconnects. A guest can
+// get a new number, so also bound all guest work together. Never refund
+// on leave: the channel can still own items from the old connection.
+const PLAYER_SHARE: usize = 256 * 1024;
+const GUEST_QUEUE_BYTES: usize = PLAYER_QUEUE_BYTES / 2;
+// Keep the final 256 KiB (128 KiB in the guest pool) for small first
+// items from players with no pending work. This is admission, not priority.
+const FIRST_ITEM: usize = 1024;
+const FIRST_RESERVE: usize = 256 * 1024;
+
+#[derive(Default)]
+struct Charges {
+    total: usize,
+    guests: HashSet<u32>,
+    guest_bytes: usize,
+    players: BTreeMap<u32, usize>,
+    warned: BTreeMap<u32, Instant>,
+}
+
+struct PlayerQueueBudget {
+    charges: Mutex<Charges>,
+    warnings: mpsc::SyncSender<u32>,
+}
+
+impl PlayerQueueBudget {
+    fn new() -> (Arc<Self>, mpsc::Receiver<u32>) {
+        let (warnings, rx) = mpsc::sync_channel(256);
+        (Arc::new(Self { charges: Mutex::default(), warnings }), rx)
+    }
+
+    fn charges(&self) -> std::sync::MutexGuard<'_, Charges> {
+        self.charges.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reserve(self: &Arc<Self>, from: u32, bytes: usize) -> Option<PlayerQueuePermit> {
+        let bytes = bytes.max(PLAYER_QUEUE_ITEM_BYTES);
+        let mut c = self.charges();
+        let used = c.players.get(&from).copied().unwrap_or_default();
+        let guest = c.guests.contains(&from);
+        let spare = if used == 0 && bytes <= FIRST_ITEM { 0 } else { FIRST_RESERVE };
+        if bytes > PLAYER_SHARE - used || bytes > (PLAYER_QUEUE_BYTES - spare).saturating_sub(c.total)
+            || (guest && bytes > (GUEST_QUEUE_BYTES - spare / 2).saturating_sub(c.guest_bytes))
+        {
+            let now = Instant::now();
+            if c.warned.get(&from).is_none_or(|at| now.duration_since(*at) >= UNKNOWN_EVENT_LOG_WINDOW) {
+                // Never let diagnostic traffic build another unbounded queue.
+                if c.warned.len() >= 1024 {
+                    c.warned.retain(|_, at| now.duration_since(*at) < UNKNOWN_EVENT_LOG_WINDOW);
+                }
+                if c.warned.len() < 1024 {
+                    c.warned.insert(from, now);
+                    let _ = self.warnings.try_send(from);
+                }
+            }
+            return None;
+        }
+        c.total += bytes;
+        if guest { c.guest_bytes += bytes; }
+        c.players.insert(from, used + bytes);
+        Some(PlayerQueuePermit { budget: self.clone(), from, guest, bytes })
+    }
+}
+
+struct PlayerQueuePermit {
+    budget: Arc<PlayerQueueBudget>,
+    from: u32,
+    guest: bool,
+    bytes: usize,
+}
+
+impl Drop for PlayerQueuePermit {
+    fn drop(&mut self) {
+        let mut c = self.budget.charges();
+        c.total -= self.bytes;
+        if self.guest { c.guest_bytes -= self.bytes; }
+        if let Some(used) = c.players.get_mut(&self.from) {
+            *used -= self.bytes;
+            if *used == 0 { c.players.remove(&self.from); }
+        }
+    }
+}
+
+fn event_queue_bytes(name: &str, args: &[Json]) -> usize {
+    PLAYER_QUEUE_ITEM_BYTES
+        .saturating_add(name.len())
+        .saturating_add(serde_json::to_vec(args).map_or(PLAYER_QUEUE_BYTES, |body| body.len()))
+}
+
+const UNKNOWN_EVENT_LOG_BURST: u8 = 3;
+const UNKNOWN_EVENT_LOG_WINDOW: Duration = Duration::from_secs(5);
+
+struct UnknownEventLog {
+    at: Instant,
+    left: u8,
+    dropped: u32,
+}
+
+impl UnknownEventLog {
+    fn new(now: Instant) -> Self {
+        Self { at: now, left: UNKNOWN_EVENT_LOG_BURST, dropped: 0 }
+    }
+
+    /// Whether to log this name, and how many names the previous window omitted.
+    fn sample(&mut self, now: Instant) -> (bool, Option<u32>) {
+        let summary = if now.duration_since(self.at) >= UNKNOWN_EVENT_LOG_WINDOW {
+            let dropped = (self.dropped > 0).then_some(self.dropped);
+            self.at = now;
+            self.left = UNKNOWN_EVENT_LOG_BURST;
+            self.dropped = 0;
+            dropped
+        } else {
+            None
+        };
+        if self.left > 0 {
+            self.left -= 1;
+            (true, summary)
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+            (false, summary)
+        }
+    }
+}
+
+fn log_event_name(name: &str) -> String {
+    format!("{name:?}")
 }
 
 /// What reaches the scripts' thread.
@@ -116,43 +283,77 @@ enum In {
     Left(PlayerInfo),
     Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
     Respawned(PlayerInfo),
-    Event { from: u32, name: String, args: Vec<Json> },
-    Command { from: u32, session: u64, queued: Instant, line: String },
+    Event {
+        from: u32,
+        name: String,
+        args: Vec<Json>,
+        _queued: PlayerQueuePermit,
+    },
+    Command {
+        from: u32,
+        session: u64,
+        queued: Instant,
+        line: String,
+        _queued: PlayerQueuePermit,
+    },
     /// A console line, and where its answer goes.
     Console(String, Instant, mpsc::Sender<String>),
     /// Answered once everything sent before it has been handled.
     Settle(mpsc::Sender<()>),
     /// An impact for the resources to pass or cancel, and where the verdict goes.
-    Impact { from: u32, impact: Impact, verdict: tokio::sync::oneshot::Sender<bool> },
+    Impact {
+        from: u32,
+        impact: Impact,
+        verdict: tokio::sync::oneshot::Sender<bool>,
+        _queued: PlayerQueuePermit,
+    },
 }
 
 /// The server's side of [`Scripts`]: hands everything to the scripts'
 /// thread.
-struct ToThread(mpsc::Sender<In>);
+struct ToThread {
+    tx: mpsc::Sender<In>,
+    player_queue: Arc<PlayerQueueBudget>,
+}
 
 impl Scripts for ToThread {
     fn joined(&self, player: &PlayerInfo) {
-        let _ = self.0.send(In::Joined(player.clone()));
+        if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
+        let _ = self.tx.send(In::Joined(player.clone()));
     }
     fn left(&self, player: &PlayerInfo) {
-        let _ = self.0.send(In::Left(player.clone()));
+        self.player_queue.charges().guests.remove(&player.id);
+        let _ = self.tx.send(In::Left(player.clone()));
     }
     fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
-        let _ = self.0.send(In::Died { player: player.clone(), killer, weapon });
+        let _ = self.tx.send(In::Died { player: player.clone(), killer, weapon });
     }
     fn respawned(&self, player: &PlayerInfo) {
-        let _ = self.0.send(In::Respawned(player.clone()));
+        let _ = self.tx.send(In::Respawned(player.clone()));
     }
     fn event(&self, from: u32, name: String, args: Vec<Json>) {
-        let _ = self.0.send(In::Event { from, name, args });
+        let Some(queued) = self.player_queue.reserve(from, event_queue_bytes(&name, &args)) else {
+            return;
+        };
+        let _ = self.tx.send(In::Event { from, name, args, _queued: queued });
     }
     fn command(&self, _from: u32, _line: String) {} // Require a connection on player commands.
     fn session_command(&self, from: u32, session: u64, line: String) {
-        let _ = self.0.send(In::Command { from, session, queued: Instant::now(), line });
+        let Some(queued) = self
+            .player_queue
+            .reserve(from, PLAYER_QUEUE_ITEM_BYTES.saturating_add(line.len()))
+        else {
+            return;
+        };
+        let _ = self.tx.send(In::Command { from, session, queued: Instant::now(), line, _queued: queued });
     }
     fn impact(&self, from: u32, impact: Impact, verdict: tokio::sync::oneshot::Sender<bool>) {
-        // A send that fails drops the verdict's sender: the server lets the impact go on.
-        let _ = self.0.send(In::Impact { from, impact, verdict });
+        // A full queue is not a vote to allow the impact.
+        let Some(queued) = self.player_queue.reserve(from, PLAYER_QUEUE_ITEM_BYTES) else {
+            let _ = verdict.send(false);
+            return;
+        };
+        let _ = self.tx.send(In::Impact { from, impact, verdict, _queued: queued });
     }
 }
 
@@ -193,11 +394,15 @@ impl Resources {
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
         let (tx, rx) = mpsc::channel();
-        server.set_scripts(Arc::new(ToThread(tx.clone())));
+        let (player_queue, warnings) = PlayerQueueBudget::new();
+        server.set_scripts(Arc::new(ToThread {
+            tx: tx.clone(),
+            player_queue,
+        }));
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, Box::new(log)).run(rx))
+            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, Box::new(log)).run(rx, warnings))
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -238,7 +443,7 @@ struct Running {
     db: crate::database::Session,
     lease: registry::Lease,
     _cars: Cars,
-    vm: Vm,
+    vm: std::rc::Rc<Vm>,
     manifest: Manifest,
     has_client: bool,
 }
@@ -256,10 +461,14 @@ struct Host {
     projection: projection::Projection,
     places: places::Sampler,
     running: BTreeMap<String, Running>,
+    unknown_events: BTreeMap<u32, UnknownEventLog>,
+    /// The running resources, for `call` between them.
+    calls: sixm_script::Calls,
     later: std::rc::Rc<std::cell::RefCell<Vec<Later>>>,
     /// Every resource's commands, kept for `commands()`, with the resource
     /// each is from.
     commands: std::rc::Rc<std::cell::RefCell<Vec<(sixm_script::CommandInfo, String)>>>,
+    refusal_log: std::cell::RefCell<RefusalLog>,
 }
 
 /// A path in a manifest: relative, inside the resource.
@@ -351,6 +560,158 @@ fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem:
     Ok(bundle)
 }
 
+pub(crate) fn check_declarations(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => return vec![format!("resources: {e}")],
+    };
+    let real_root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(e) => return vec![format!("resources: {e}")],
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        match entry.and_then(|e| e.file_type().map(|kind| (e, kind))) {
+            Ok((entry, kind)) if kind.is_dir() => dirs.push(entry.path()),
+            Err(e) => out.push(format!("resources: {e}")),
+            _ => {}
+        }
+    }
+    dirs.sort();
+    for dir in dirs {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { continue };
+        if !dir.canonicalize().is_ok_and(|path| path.starts_with(&real_root)) {
+            out.push(format!("{name}: resource directory is outside the configured folder"));
+            continue;
+        }
+        let plain = dir.join("resource.toml");
+        let fx_file = fivem::file(&dir);
+        if !plain.exists() && fx_file.is_none() { continue; }
+        if !good_name(name) {
+            out.push(format!("{name}: invalid resource name"));
+            continue;
+        }
+        let loaded = if let Some(file) = fx_file {
+            checked_asset(&dir, file).and_then(|_| fivem::load_for_check(&dir, file))
+                .map(|(m, fx)| (m, Some(fx)))
+        } else {
+            checked_asset(&dir, "resource.toml").and_then(|p| {
+                let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+                toml::from_str::<Manifest>(&text).map_err(|e| e.to_string())
+            }).map(|m| (m, None))
+        };
+        let (manifest, fx) = match loaded {
+            Ok(ok) => ok,
+            Err(e) => {
+                out.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        out.extend(fx.iter().flat_map(|fx| &fx.notes).map(|s| format!("{name}: {s}")));
+        if let Err(e) = manifest.voice_policy(name) {
+            out.push(format!("{name}: {e}"));
+        }
+        let declared = out.len();
+        if let Err(e) = check_client_declaration(&manifest) {
+            out.extend(e.into_iter().map(|s| format!("{name}: {s}")));
+        }
+        let bundle_paths = manifest.client_scripts.iter().chain(&manifest.files)
+            .chain(&manifest.ui_page).chain(fx.iter().flat_map(|fx| &fx.texts))
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut raw_bytes = 0u64;
+        for path in &bundle_paths {
+            match checked_asset(&dir, path).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+                Ok(meta) => raw_bytes = raw_bytes.saturating_add(meta.len()),
+                Err(e) => out.push(format!("{name}: {path}: {e}")),
+            }
+        }
+        if raw_bytes > larp_net::proto::MAX_BUNDLE as u64 {
+            out.push(format!("{name}: raw client files exceed the bundle limit"));
+        }
+        // Check the same encoding/aggregate limits and UTF-8 as runtime,
+        // without installing resources or running their scripts. Don't
+        // allocate for files already known oversized or outside the root.
+        if out.len() == declared
+            && let Err(e) = client_bundle(name, &dir, &manifest, fx.as_ref())
+        {
+            out.push(format!("{name}: {e}"));
+        }
+        for path in manifest.server_scripts.iter().collect::<std::collections::BTreeSet<_>>() {
+            // NUI files may be binary even when also declared as scripts.
+            // Every server script needs its own bounded text validation.
+            if let Err(e) = checked_asset(&dir, path).and_then(|p| {
+                let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+                use std::io::Read as _;
+                let mut bytes = Vec::new();
+                f.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > 4 * 1024 * 1024 {
+                    return Err("server source exceeds the preflight read limit".into());
+                }
+                std::str::from_utf8(&bytes).map_err(|_| "server source is not UTF-8".to_owned())?;
+                Ok(())
+            })
+            {
+                out.push(format!("{name}: {path}: {e}"));
+            }
+        }
+    }
+    out
+}
+
+fn check_client_declaration(manifest: &Manifest) -> Result<(), Vec<String>> {
+    use sixm_script::nui;
+    let mut out = Vec::new();
+    for path in manifest.files.iter().chain(&manifest.client_scripts) {
+        if path.eq_ignore_ascii_case(nui::INDEX) || path.eq_ignore_ascii_case(sixm_script::fivem::INDEX) {
+            out.push(format!("{path}: reserved NUI metadata filename"));
+        }
+    }
+    if let Some(page) = &manifest.ui_page {
+        if nui::mime_for(page) != Some("text/html; charset=utf-8") || !nui::valid_path(page) {
+            out.push(format!("{page}: NUI ui_page must be a local HTML file"));
+        }
+        let mut seen = HashSet::new();
+        for path in std::iter::once(page).chain(manifest.files.iter().filter(|p| *p != page)) {
+            if !nui::valid_path(path) || !seen.insert(path.to_ascii_lowercase()) {
+                out.push(format!("{path}: unsupported or duplicate NUI asset path"));
+            }
+        }
+        if seen.len() > nui::MAX_FILES {
+            out.push("too many NUI assets".into());
+        }
+    }
+    if out.is_empty() { Ok(()) } else { Err(out) }
+}
+
+#[test]
+fn preflight_reports_all_static_client_declaration_errors() {
+    let manifest: Manifest = toml::from_str(r#"
+        client_scripts = [".SIXM-FIVEM-V1"]
+        files = ["paint.png", "PAINT.PNG", "../other.png"]
+        ui_page = "wrong.txt"
+    "#).unwrap();
+    let errors = check_client_declaration(&manifest).unwrap_err();
+    assert!(errors.iter().any(|e| e.contains("reserved")));
+    assert!(errors.iter().any(|e| e.contains("ui_page")));
+    assert!(errors.iter().any(|e| e.contains("PAINT.PNG")));
+    assert!(errors.iter().any(|e| e.contains("../other.png")));
+}
+
+fn checked_asset(dir: &Path, relative: &str) -> Result<PathBuf, String> {
+    let root = dir.canonicalize().map_err(|e| e.to_string())?;
+    let real = inside(dir, relative)?.canonicalize().map_err(|e| e.to_string())?;
+    if !real.starts_with(root) || !real.is_file() {
+        return Err("not a file within the resource directory".into());
+    }
+    if matches!(relative, "resource.toml" | "fxmanifest.lua" | "__resource.lua")
+        && real.metadata().map_err(|e| e.to_string())?.len() > 4 * 1024 * 1024
+    {
+        return Err("resource manifest larger than 4 MiB".into());
+    }
+    Ok(real)
+}
+
 /// A resource's name: what its folder is called, plain.
 fn good_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 48 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -377,8 +738,10 @@ impl Host {
             projection: Default::default(),
             places: Default::default(),
             running: BTreeMap::new(),
+            calls: Default::default(), unknown_events: BTreeMap::new(),
             later: Default::default(),
             commands: Default::default(),
+            refusal_log: Default::default(),
         }
     }
 
@@ -405,7 +768,7 @@ impl Host {
         out
     }
 
-    fn run(mut self, rx: mpsc::Receiver<In>) {
+    fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>) {
         let found = self.found();
         if found.is_empty() {
             self.say(format!("resources: none in {} (a folder per resource, with a resource.toml or a FiveM fxmanifest.lua)", self.dir.display()));
@@ -418,6 +781,9 @@ impl Host {
         }
         let mut next_database = 0usize;
         loop {
+            for id in warnings.try_iter().take(8) {
+                (self.log)(format!("#{id} exceeded a resource queue budget: dropping work"));
+            }
             match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(i @ In::Settle(_)) => {
                     self.take(i);
@@ -469,6 +835,7 @@ impl Host {
             In::Left(p) => {
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
                 self.fire_all("player_left", &[player]);
+                let _ = self.unknown_events.remove(&p.id);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
@@ -482,7 +849,7 @@ impl Host {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
                 self.fire_all("player_respawned", &[p]);
             }
-            In::Event { from, name, args } => {
+            In::Event { from, name, args, .. } => {
                 let mut heard = false;
                 for (rname, r) in &self.running {
                     if r.vm.listens(&name) {
@@ -493,10 +860,24 @@ impl Host {
                     }
                 }
                 if !heard {
-                    (self.log)(format!("#{from} sent event `{name}`, which no resource listens for: dropped"));
+                    let now = Instant::now();
+                    let (log_name, dropped) = self
+                        .unknown_events
+                        .entry(from)
+                        .or_insert_with(|| UnknownEventLog::new(now))
+                        .sample(now);
+                    if let Some(dropped) = dropped {
+                        (self.log)(format!("#{from} sent {dropped} more unknown events: dropped"));
+                    }
+                    if log_name {
+                        let name = log_event_name(&name);
+                        (self.log)(format!(
+                            "#{from} sent event {name}, which no resource listens for: dropped"
+                        ));
+                    }
                 }
             }
-            In::Command { from, session, queued, line } => {
+            In::Command { from, session, queued, line, .. } => {
                 if !self.handle.current_command(from, session) { return }
                 self.session.set(Some((Some(session), queued)));
                 if let Err(e) = self.command(from, &line) {
@@ -510,7 +891,7 @@ impl Host {
                 self.session.set(None);
                 let _ = reply.send(said);
             }
-            In::Impact { from, impact, verdict } => {
+            In::Impact { from, impact, verdict, .. } => {
                 let _ = verdict.send(self.impact(from, &impact));
             }
         }
@@ -568,6 +949,36 @@ impl Host {
         go_on
     }
 
+    /// Only the command's owner can veto it. Reasons are single-line.
+    fn refused(&self, owner: &str, vm: &Vm, source: u32, name: &str, args: &[String]) -> Option<String> {
+        if !vm.handles("command") {
+            return None;
+        }
+        let asked = [Json::from(source), Json::from(name), Json::from(args)];
+        let (refused, errors) = vm.refusal("command", &asked);
+        for e in errors {
+            (self.log)(format!("[{owner}] error: {e}"));
+        }
+        refused.map(|reason| {
+            let (allowed, suppressed) = self.refusal_log.borrow_mut().note(Instant::now());
+            if suppressed > 0 {
+                (self.log)(format!("command refusals: {suppressed} log entries suppressed"));
+            }
+            if allowed {
+                let name = refusal_text(name, 64);
+                let owner = refusal_text(owner, 64);
+                (self.log)(format!("[{owner}] refused command /{name}"));
+            }
+            let reason = refusal_text(&reason, MOST_REASON);
+            let why = reason.trim();
+            if why.is_empty() {
+                format!("/{} is not allowed right now", refusal_text(name, 64))
+            } else {
+                why.to_owned()
+            }
+        })
+    }
+
     fn fire_all(&self, event: &str, args: &[Json]) {
         for (name, r) in &self.running {
             for e in r.vm.fire(event, args) {
@@ -587,6 +998,11 @@ impl Host {
             let Some(info) = r.vm.command_info(&name) else { continue };
             if info.restricted && source != 0 && !self.is_admin(source) {
                 return Err(format!("/{name}: only an admin may"));
+            }
+            if source != 0 {
+                if let Some(why) = self.refused(rname, &r.vm, source, &name, &args) {
+                    return Err(why);
+                }
             }
             return match r.vm.command(&name, source, &args, line) {
                 Some(Err(e)) => {
@@ -662,6 +1078,8 @@ impl Host {
         match self.running.remove(name) {
             Some(r) => {
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
+                // Not called from here on, not even by its own stopping.
+                self.calls.withdraw(name);
                 r.lease.seal();
                 r.vm.fire("resource_stopping", &[]);
                 r.db.stop();
@@ -694,6 +1112,7 @@ impl Host {
             let bundle = client_bundle(name, &dir, &manifest, fx.as_ref())?;
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
+            vm.join(&self.calls);
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
             self.api(&vm, cars.1.clone())?;
@@ -739,7 +1158,7 @@ impl Host {
             Ok(Running {
                 db,
                 lease,
-                vm,
+                vm: std::rc::Rc::new(vm),
                 manifest,
                 has_client,
                 _cars: cars,
@@ -750,6 +1169,7 @@ impl Host {
                 let again = self.running.contains_key(name);
                 let had_client = self.running.get(name).is_some_and(|o| o.has_client);
                 if let Some(old) = self.running.remove(name) {
+                    self.calls.withdraw(name);
                     old.lease.seal();
                     old.vm.fire("resource_stopping", &[]);
                     old.db.stop();
@@ -766,6 +1186,8 @@ impl Host {
                 );
                 r.db.activate();
                 self.running.insert(name.to_owned(), r);
+                // Only now: a resource that failed to start was never callable.
+                self.calls.publish(&self.running[name].vm);
                 self.refresh_commands();
                 let r = &self.running[name];
                 // Players already in, for a resource that greets them.
@@ -808,13 +1230,23 @@ impl Host {
         })?;
         let h = self.handle.clone();
         vm.function("", "players", move |lua, ()| {
-            let list: Vec<Json> = h.players().iter().map(|p| player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id))).collect();
+            let list: Vec<Json> = h.players().iter().map(|p| {
+                let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
+                with_weapon(&mut j, h.weapon(p.id));
+                j
+            }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
         })?;
         if vm.name() == "moderation" {
             let (h, admins, session) = (self.handle.clone(), self.admins.clone(), self.session.clone());
             let moves = std::rc::Rc::new(std::cell::RefCell::new(larp_net::server::Moves::default()));
             let (step, step_handle, step_admins) = (moves.clone(), h.clone(), admins.clone());
+            let (refuse, refuse_handle) = (moves.clone(), h.clone());
+            // A game's refusal of the move it was asked for (its own words).
+            vm.function("", "move_refused", move |_, (src, reason): (u32, String)| {
+                refuse.borrow_mut().refused(&refuse_handle, src, &reason);
+                Ok(())
+            })?;
             vm.function("", "step_move_group", move |_, enabled: bool| {
                 let roles = step_admins.read().unwrap_or_else(|e| e.into_inner());
                 Ok(step.borrow_mut().step_group(&step_handle, &roles, enabled))
@@ -834,7 +1266,11 @@ impl Host {
         }
         let h = self.handle.clone();
         vm.function("", "player", move |lua, id: u32| match h.player(id) {
-            Some((p, pos)) => sixm_script::to_lua(lua, &player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id))),
+            Some((p, pos)) => {
+                let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
+                with_weapon(&mut j, h.weapon(id));
+                sixm_script::to_lua(lua, &j)
+            }
             None => Ok(Value::Nil),
         })?;
         let h = self.handle.clone();
@@ -868,6 +1304,24 @@ impl Host {
         })?;
         let h = self.handle.clone();
         vm.function("", "remove_object", move |_, object: u32| Ok(h.remove_object(object)))?;
+        let h = self.handle.clone();
+        vm.function("", "set_car_looks", move |lua, (object, looks): (u32, Value)| {
+            let set = lua
+                .from_value::<CarLooks>(looks)
+                .map_err(|_| "give {kit, parts = {{slot, item}, ...}, dirt}, hashes as hex strings")
+                .and_then(CarLooks::checked);
+            Ok(match set.and_then(|set| h.set_car_looks(object, set)) {
+                Ok(_) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
+        let h = self.handle.clone();
+        vm.function("", "car_looks", move |lua, object: u32| {
+            match h.car_looks(object) {
+                Some(looks) => sixm_script::to_lua(lua, &car_looks_json(&looks)),
+                None => Ok(Value::Nil),
+            }
+        })?;
         let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let h = self.handle.clone();
@@ -955,6 +1409,70 @@ impl Host {
     }
 }
 
+/// What a script gives `set_car_looks`. Hashes are hex strings, as a script's
+/// number cannot hold every one; `dirt` runs from 0 (clean) to 1, and the
+/// stored dirt stays when it is left out. The kit is needed: a game fits
+/// nothing for a kit that is not the model's own.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CarLooks {
+    kit: Option<String>,
+    parts: Vec<(String, String)>,
+    dirt: Option<f64>,
+}
+
+impl CarLooks {
+    fn checked(self) -> Result<larp_net::proto::VehicleLooks, &'static str> {
+        let hash = |text: &str| {
+            let digits = text.strip_prefix("0x").unwrap_or(text);
+            if digits.is_empty() || digits.len() > 8 {
+                return None;
+            }
+            u32::from_str_radix(digits, 16).ok()
+        };
+        let Some(kit) = self.kit.as_deref().map(hash) else {
+            return Err("a kit is needed");
+        };
+        let Some(kit) = kit else {
+            return Err("a hash is not up to 8 hex digits");
+        };
+        if self.parts.len() > larp_net::MAX_VEHICLE_LOOKS_PARTS {
+            return Err("too many parts");
+        }
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for (slot, item) in &self.parts {
+            let (Some(slot), Some(item)) = (hash(slot), hash(item)) else {
+                return Err("a hash is not up to 8 hex digits");
+            };
+            parts.push((slot, item));
+        }
+        let dirt = match self.dirt {
+            Some(d) if (0.0..=1.0).contains(&d) => Some((d * 255.0).round() as u8),
+            Some(_) => return Err("dirt is a number from 0 to 1"),
+            None => None,
+        };
+        Ok(larp_net::proto::VehicleLooks {
+            kit,
+            parts,
+            dirt_level: dirt,
+            ..Default::default()
+        })
+    }
+}
+
+/// The looks `car_looks` hands a script, in the shape `set_car_looks` takes.
+fn car_looks_json(looks: &larp_net::proto::VehicleLooks) -> Json {
+    let hex = |v: u32| Json::from(format!("{v:x}"));
+    let mut out = serde_json::json!({
+        "kit": hex(looks.kit),
+        "parts": looks.parts.iter().map(|&(slot, item)| Json::from(vec![hex(slot), hex(item)])).collect::<Vec<_>>(),
+    });
+    if let Some(dirt) = looks.dirt_level {
+        out["dirt"] = Json::from(f64::from(dirt) / 255.0);
+    }
+    out
+}
+
 /// `world.set_traffic` and `world.set_people`: true, or false and why.
 fn set_density(
     handle: &Handle,
@@ -1018,6 +1536,15 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
         None => {}
     }
     j
+}
+
+/// `weapon`: the hash of what the player's last state said they hold, as hex
+/// like the weapons resource's names. Their game's claim; absent when none is
+/// known. Only `player` and `players` carry it, as with `car`.
+fn with_weapon(player: &mut Json, weapon: Option<u64>) {
+    if let Some(w) = weapon {
+        player["weapon"] = Json::String(format!("{w:08x}"));
+    }
 }
 
 #[cfg(test)]
