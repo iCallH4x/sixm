@@ -260,7 +260,7 @@ fn lost(error: &str, still: Option<Duration>) -> String {
 
 /// What a client whose connection just went had still said: a goodbye and the
 /// end of the connection can come together, and either may be seen first.
-async fn last_words(incoming: &mut mpsc::UnboundedReceiver<Result<Option<ClientMsg>, Error>>) -> Option<String> {
+async fn last_words(incoming: &mut mpsc::Receiver<Result<Option<ClientMsg>, Error>>) -> Option<String> {
     let words = async {
         while let Some(Ok(Some(msg))) = incoming.recv().await {
             match msg {
